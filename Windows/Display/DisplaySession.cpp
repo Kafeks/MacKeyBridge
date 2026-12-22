@@ -1,423 +1,253 @@
 #include "DisplaySession.hpp"
 
-#include "Capture.hpp"
-#include "Encoder.hpp"
-#include "Protocol.hpp"
-#include "VirtualDisplay.hpp"
-
-#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#pragma comment(lib, "ws2_32.lib")
-#endif
+#include <mmsystem.h>
 
-#include <atomic>
+#include "Capture.hpp"
+#include "Encoder.hpp"
+#include "VirtualDisplay.hpp"
+
+#include <algorithm>
 #include <chrono>
-#include <cstring>
+#include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <thread>
+
+#ifdef _MSC_VER
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "winmm.lib")
+#endif
 
 namespace display {
 
-namespace {
-uint64_t nowUs() {
-    using namespace std::chrono;
-    return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
-}
-
-#ifdef _WIN32
-uint64_t now100ns() {
-    return nowUs() * 10ull;
-}
-
-std::wstring widen(const std::string& s) {
-    if (s.empty()) return {};
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-    if (len <= 0) return {};
-    std::wstring out(static_cast<size_t>(len - 1), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, out.data(), len);
-    return out;
-}
-
-struct MonitorPick {
-    uint32_t width = 0;
-    uint32_t height = 0;
-    std::wstring device;
-    RECT rect{};
-    bool found = false;
-};
-
-BOOL CALLBACK PickMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
-    auto* p = reinterpret_cast<MonitorPick*>(data);
-    MONITORINFOEXW info{};
-    info.cbSize = sizeof(info);
-    if (!GetMonitorInfoW(monitor, &info)) return TRUE;
-    const uint32_t w = static_cast<uint32_t>(info.rcMonitor.right - info.rcMonitor.left);
-    const uint32_t h = static_cast<uint32_t>(info.rcMonitor.bottom - info.rcMonitor.top);
-    if (w == p->width && h == p->height) {
-        p->device = info.szDevice;
-        p->rect = info.rcMonitor;
-        p->found = true;
-        if (info.rcMonitor.left > 0 || info.rcMonitor.top > 0) return FALSE;
-    }
-    return TRUE;
-}
-#endif
-}
+using Clock = std::chrono::steady_clock;
+using std::chrono::microseconds;
+using std::chrono::milliseconds;
 
 class DisplaySession::Impl {
 public:
-    Impl() = default;
-    ~Impl() { stop(); }
+    Impl(std::function<void(const StreamStatus&)> onStatus, std::function<void(const StreamStats&)> onStats)
+        : onStatus_(std::move(onStatus)), onStats_(std::move(onStats)), worker_([this] { loop(); }) {}
 
-    void start(const RenderConfig& config, std::string& error) {
-        stop();
-#ifdef _WIN32
-        RenderConfig local = config;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            config_ = local;
-            stats_ = {};
-            status_ = {StreamState::Starting, local.width, local.height, local.fps, "starting"};
-            keyframeRequested_ = false;
-        }
-        emitStatus();
-
-        WSADATA wsa{};
-        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-            setError("WSAStartup failed");
-            error = "WSAStartup failed";
-            return;
-        }
-        wsaStarted_ = true;
-
-        DisplayConfig dc{};
-        dc.width = local.width;
-        dc.height = local.height;
-        dc.refreshMilliHz = local.fps * 1000;
-        std::string vErr;
-        if (!virtualDisplay_.configure(dc, vErr) || !virtualDisplay_.enable(vErr)) {
-            setError(vErr.empty() ? "virtual display enable failed" : vErr);
-            error = status().message;
-            cleanup();
-            return;
-        }
-
-        std::wstring device = widen(virtualDisplay_.monitorDeviceName());
-        if (device.empty()) {
-            MonitorPick pick{};
-            pick.width = local.width;
-            pick.height = local.height;
-            EnumDisplayMonitors(nullptr, nullptr, PickMonitor, reinterpret_cast<LPARAM>(&pick));
-            if (pick.found) device = pick.device;
-        }
-        if (device.empty()) {
-            setError("failed to locate virtual display monitor");
-            error = status().message;
-            cleanup();
-            return;
-        }
-
-        if (!capture_.initialize(device, vErr)) {
-            setError(vErr.empty() ? "capture init failed" : vErr);
-            error = status().message;
-            cleanup();
-            return;
-        }
-        if (!encoder_.initialize(capture_.width(), capture_.height(), local.fps, local.quality, vErr)) {
-            setError(vErr.empty() ? "encoder init failed" : vErr);
-            error = status().message;
-            cleanup();
-            return;
-        }
-
-        socket_ = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (socket_ == INVALID_SOCKET) {
-            setError("socket creation failed");
-            error = status().message;
-            cleanup();
-            return;
-        }
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(local.peerPort);
-        if (inet_pton(AF_INET, local.peerIp.c_str(), &addr.sin_addr) != 1) {
-            setError("invalid peer IP");
-            error = status().message;
-            cleanup();
-            return;
-        }
-        peer_ = addr;
-        peerValid_ = true;
-
-        running_ = true;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            status_ = {StreamState::Streaming, capture_.width(), capture_.height(), local.fps, ""};
-        }
-        emitStatus();
-        worker_ = std::thread([this]() { run(); });
-#else
-        (void)config;
-        error = "Windows only";
-        setError(error);
-#endif
+    ~Impl() {
+        request([this] { quit_ = true; });
+        worker_.join();
     }
 
+    void start(const RenderConfig& c) {
+        request([&] { wanted_ = c; });
+    }
     void stop() {
-        bool wasRunning = false;
-#ifdef _WIN32
-        wasRunning = running_.exchange(false);
-        if (worker_.joinable()) worker_.join();
-        cleanup();
-#endif
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (status_.state != StreamState::Off || wasRunning) {
-                status_ = {StreamState::Off, 0, 0, 0, ""};
-            }
-        }
-        emitStatus();
+        request([this] { wanted_.reset(); });
     }
-
     void requestKeyframe() {
-        std::lock_guard<std::mutex> lock(mu_);
-        keyframeRequested_ = true;
+        std::lock_guard<std::mutex> lk(mu_);
+        keyframe_ = true;
     }
-
     StreamStatus status() const {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::lock_guard<std::mutex> lk(mu_);
         return status_;
     }
 
-    StreamStats stats() const {
-        std::lock_guard<std::mutex> lock(mu_);
-        return stats_;
-    }
-
-    std::function<void(const StreamStatus&)> onStatus;
-    std::function<void(const StreamStats&)> onStats;
-
 private:
-#ifdef _WIN32
-    void cleanup() {
-        if (socket_ != INVALID_SOCKET) {
-            closesocket(socket_);
-            socket_ = INVALID_SOCKET;
+    template <class F>
+    void request(F change) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            change();
+            ++generation_;
         }
-        peerValid_ = false;
-        encoder_.shutdown();
-        capture_.shutdown();
-        std::string err;
-        virtualDisplay_.disable(err);
-        if (wsaStarted_) {
-            WSACleanup();
-            wsaStarted_ = false;
-        }
+        cv_.notify_all();
     }
 
-    void run() {
-        using namespace std::chrono;
-        RenderConfig cfg;
+    bool cancelled(uint64_t gen) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return generation_ != gen;
+    }
+
+    // Sleeps until `t`; true = a new request arrived meanwhile.
+    bool sleepUntil(Clock::time_point t, uint64_t gen) {
+        std::unique_lock<std::mutex> lk(mu_);
+        return cv_.wait_until(lk, t, [&] { return generation_ != gen; });
+    }
+
+    void setStatus(StreamStatus s) {
         {
-            std::lock_guard<std::mutex> lock(mu_);
-            cfg = config_;
+            std::lock_guard<std::mutex> lk(mu_);
+            status_ = s;
         }
-        const uint32_t fps = cfg.fps ? cfg.fps : 60;
-        const auto frameInterval = microseconds(1000000 / fps);
-        auto next = steady_clock::now();
-        auto statsWindowStart = steady_clock::now();
-        uint32_t framesSent = 0;
-        uint64_t bytesSent = 0;
-        uint32_t dropped = 0;
-        uint32_t encodeMsAccum = 0;
-        uint32_t encodeSamples = 0;
-        uint32_t frameId = 0;
+        if (onStatus_) onStatus_(s);
+    }
 
-        while (running_) {
-            next += frameInterval;
-            auto now = steady_clock::now();
-            if (now > next + frameInterval) {
-                dropped++;
-                next = now;
-            }
-            std::this_thread::sleep_until(next);
-            if (!running_) break;
-
-            bool wantKeyframe = false;
+    void loop() {
+        const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+        uint64_t seen = 0;
+        while (true) {
+            std::optional<RenderConfig> config;
             {
-                std::lock_guard<std::mutex> lock(mu_);
-                wantKeyframe = keyframeRequested_;
-                keyframeRequested_ = false;
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return generation_ != seen; });
+                seen = generation_;
+                if (quit_) break;
+                config = wanted_;
+                keyframe_ = false;
             }
-            if (wantKeyframe) encoder_.requestKeyframe();
+            if (config) {
+                setStatus({StreamState::Starting, config->width, config->height, config->fps, ""});
+                std::string error;
+                timeBeginPeriod(1);  // the default timer resolution (15.6 ms) is too coarse for 60 frames per second
+                const bool ok = stream(*config, seen, error);
+                timeEndPeriod(1);
+                if (cancelled(seen)) continue;  // the next request decides; the monitor stays on for a restart
+                if (!ok) setStatus({StreamState::Error, 0, 0, 0, error});
+                monitor_.stop();
+            } else {
+                monitor_.stop();
+                if (status().state != StreamState::Off) setStatus({});
+            }
+        }
+        monitor_.stop();
+        if (com) CoUninitialize();
+    }
 
-            Frame frame;
-            std::string err;
-            if (!capture_.capture(frame, err)) {
-                setError(err.empty() ? "capture failed" : err);
-                running_ = false;
-                break;
-            }
-            if (frame.width != cfg.width || frame.height != cfg.height) {
-                cfg.width = frame.width;
-                cfg.height = frame.height;
-                if (!encoder_.initialize(frame.width, frame.height, fps, cfg.quality, err)) {
-                    setError(err.empty() ? "encoder reinit failed" : err);
-                    running_ = false;
-                    break;
-                }
-            }
+    // Runs until a new request arrives (true) or something fails for good (false).
+    bool stream(const RenderConfig& c, uint64_t gen, std::string& error) {
+        DisplayConfig mode;
+        mode.width = std::clamp(c.width, 640u, 7680u) & ~1u;
+        mode.height = std::clamp(c.height, 480u, 4320u) & ~1u;
+        mode.refreshHz = std::clamp(c.fps, 30u, 120u);
+        std::wstring device;
+        if (!monitor_.start(mode, [&] { return cancelled(gen); }, device, error)) return false;
 
-            EncodedFrame encoded;
-            const auto encStart = steady_clock::now();
-            if (!encoder_.encode(frame.nv12.data(), frame.nv12.size(), now100ns(), false, encoded, err)) {
-                setError(err.empty() ? "encode failed" : err);
-                running_ = false;
-                break;
+        struct Socket {
+            SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            ~Socket() {
+                if (s != INVALID_SOCKET) closesocket(s);
             }
-            const auto encEnd = steady_clock::now();
-            const uint32_t encMs = static_cast<uint32_t>(duration_cast<milliseconds>(encEnd - encStart).count());
-            encodeMsAccum += encMs;
-            encodeSamples++;
+        } sock;
+        sockaddr_in peer{};
+        peer.sin_family = AF_INET;
+        peer.sin_port = htons(c.peerPort);
+        if (sock.s == INVALID_SOCKET || c.peerPort == 0 || inet_pton(AF_INET, c.peerIp.c_str(), &peer.sin_addr) != 1) {
+            error = "No UDP connection to the Mac";
+            return false;
+        }
+        const int sendBuffer = 2 * 1024 * 1024;  // a keyframe is sent as one burst of datagrams
+        setsockopt(sock.s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sendBuffer), sizeof sendBuffer);
 
-            if (encoded.annexB.empty()) {
+        Capture capture;
+        capture.initialize(device);
+        Encoder encoder;
+        Frame frame;
+        uint32_t encW = 0, encH = 0, frameId = 0;
+        bool allowHardware = true;
+        const auto interval = microseconds(1'000'000 / mode.refreshHz);
+        const auto begin = Clock::now();
+        auto next = begin;
+        auto lastPicture = begin;
+
+        auto window = begin;
+        uint32_t sent = 0, dropped = 0, encoded = 0;
+        uint64_t bytes = 0, encodeUs = 0;
+
+        while (true) {
+            next += interval;
+            const auto now = Clock::now();
+            if (now > next) {  // too slow for this frame rate: skip instead of trying to catch up
+                const auto behind = (now - next) / interval + 1;
+                dropped += (uint32_t)std::min<long long>((long long)behind, 1000);
+                next += behind * interval;
+            }
+            if (sleepUntil(next, gen)) return true;
+
+            if (!capture.capture(frame, error)) {
+                // Lock screen, UAC prompt, mode change: normal and temporary, the Mac keeps the last picture.
+                if (error == "The virtual monitor is gone" && Clock::now() - lastPicture > std::chrono::seconds(10)) return false;
+                if (sleepUntil(Clock::now() + milliseconds(200), gen)) return true;
+                next = Clock::now();
                 continue;
             }
+            lastPicture = Clock::now();
 
-            if (peerValid_ && socket_ != INVALID_SOCKET) {
-                const size_t maxPayload = kFragmentPayload;
-                const size_t total = encoded.annexB.size();
-                const uint16_t fragCount = static_cast<uint16_t>((total + maxPayload - 1) / maxPayload);
-                const uint64_t ts = nowUs();
-                bool sentAll = true;
-                for (uint16_t i = 0; i < fragCount; ++i) {
-                    VideoPacket pkt{};
-                    pkt.frameId = frameId;
-                    pkt.fragmentIndex = i;
-                    pkt.fragmentCount = fragCount;
-                    pkt.flags = encoded.keyframe ? 1 : 0;
-                    pkt.streamId = 0;
-                    pkt.timestampUs = ts;
-                    const size_t off = static_cast<size_t>(i) * maxPayload;
-                    const size_t n = std::min(maxPayload, total - off);
-                    pkt.payload.assign(encoded.annexB.begin() + off, encoded.annexB.begin() + off + n);
-                    auto buf = pkt.encode();
-                    const int r = ::sendto(socket_, reinterpret_cast<const char*>(buf.data()), static_cast<int>(buf.size()), 0,
-                                           reinterpret_cast<const sockaddr*>(&peer_), sizeof(peer_));
-                    if (r == SOCKET_ERROR) {
-                        sentAll = false;
-                        dropped++;
-                        break;
-                    }
-                    bytesSent += buf.size();
-                }
-                if (sentAll) {
-                    framesSent++;
-                    frameId++;
-                }
+            if (frame.width != encW || frame.height != encH) {
+                if (!encoder.initialize(frame.width, frame.height, mode.refreshHz, c.quality, allowHardware, error)) return false;
+                encW = frame.width;
+                encH = frame.height;
+                setStatus({StreamState::Streaming, encW, encH, mode.refreshHz, ""});
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (keyframe_) encoder.requestKeyframe();
+                keyframe_ = false;
             }
 
-            const auto winEnd = steady_clock::now();
-            const auto elapsed = duration_cast<milliseconds>(winEnd - statsWindowStart).count();
+            std::vector<EncodedFrame> ready;
+            const auto t0 = Clock::now();
+            const uint64_t timestampUs = (uint64_t)std::chrono::duration_cast<microseconds>(t0 - begin).count();
+            if (!encoder.encode(frame.nv12, timestampUs * 10, ready, error)) {
+                if (!encoder.hardware()) return false;
+                allowHardware = false;  // some hardware encoders accept the settings and then fail: use the software one
+                encW = encH = 0;
+                continue;
+            }
+            encodeUs += (uint64_t)std::chrono::duration_cast<microseconds>(Clock::now() - t0).count();
+            ++encoded;
+
+            for (const EncodedFrame& f : ready) {
+                bool ok = true;
+                for (const auto& d : packetize(c.token.data(), frameId, f.keyframe, timestampUs, f.annexB)) {
+                    ok = ::sendto(sock.s, reinterpret_cast<const char*>(d.data()), (int)d.size(), 0,
+                                  reinterpret_cast<const sockaddr*>(&peer), sizeof peer) != SOCKET_ERROR;
+                    if (!ok) break;
+                    bytes += d.size();
+                }
+                ++frameId;  // also after a failure: the gap tells the Mac to ask for a keyframe
+                ok ? ++sent : ++dropped;
+            }
+
+            const auto elapsed = std::chrono::duration_cast<milliseconds>(Clock::now() - window).count();
             if (elapsed >= 1000) {
-                StreamStats s{};
-                s.fps = static_cast<uint8_t>(std::min<uint32_t>(255, framesSent * 1000 / static_cast<uint32_t>(elapsed)));
-                s.bitrateKbps = static_cast<uint16_t>(std::min<uint64_t>(65535, (bytesSent * 8) / static_cast<uint64_t>(elapsed)));
-                s.encodeMs = static_cast<uint8_t>(std::min<uint32_t>(255, encodeSamples ? (encodeMsAccum / encodeSamples) : 0));
-                s.droppedFrames = static_cast<uint16_t>(std::min<uint32_t>(65535, dropped));
-                s.rttMs = 0;
-                {
-                    std::lock_guard<std::mutex> lock(mu_);
-                    stats_ = s;
-                }
-                emitStats();
-                statsWindowStart = winEnd;
-                framesSent = 0;
-                bytesSent = 0;
-                dropped = 0;
-                encodeMsAccum = 0;
-                encodeSamples = 0;
+                StreamStats s;
+                s.fps = (uint8_t)std::min<uint64_t>(255, (sent * 1000ull + 500) / (uint64_t)elapsed);
+                s.bitrateKbps = (uint16_t)std::min<uint64_t>(65535, bytes * 8 / (uint64_t)elapsed);
+                s.encodeMs = (uint8_t)std::min<uint64_t>(255, encoded ? encodeUs / encoded / 1000 : 0);
+                s.droppedFrames = (uint16_t)std::min<uint32_t>(65535, dropped);
+                if (onStats_) onStats_(s);
+                window = Clock::now();
+                sent = dropped = encoded = 0;
+                bytes = encodeUs = 0;
             }
         }
-
-        if (running_) {
-            running_ = false;
-        }
-    }
-#endif
-
-    void setError(const std::string& message) {
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            status_.state = StreamState::Error;
-            status_.message = message;
-        }
-        emitStatus();
     }
 
-    void emitStatus() {
-        StreamStatus s;
-        std::function<void(const StreamStatus&)> cb;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            s = status_;
-            cb = onStatus;
-        }
-        if (cb) cb(s);
-    }
-
-    void emitStats() {
-        StreamStats s;
-        std::function<void(const StreamStats&)> cb;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            s = stats_;
-            cb = onStats;
-        }
-        if (cb) cb(s);
-    }
+    const std::function<void(const StreamStatus&)> onStatus_;
+    const std::function<void(const StreamStats&)> onStats_;
 
     mutable std::mutex mu_;
-    RenderConfig config_{};
-    StreamStatus status_{};
-    StreamStats stats_{};
-    std::atomic<bool> running_{false};
-    bool keyframeRequested_ = false;
-#ifdef _WIN32
-    std::thread worker_;
-    VirtualDisplay virtualDisplay_;
-    Capture capture_;
-    Encoder encoder_;
-    SOCKET socket_ = INVALID_SOCKET;
-    sockaddr_in peer_{};
-    bool peerValid_ = false;
-    bool wsaStarted_ = false;
-#endif
+    std::condition_variable cv_;
+    std::optional<RenderConfig> wanted_;
+    uint64_t generation_ = 0;
+    bool quit_ = false;
+    bool keyframe_ = false;
+    StreamStatus status_;
+
+    VirtualDisplay monitor_;  // worker thread only
+    std::thread worker_;      // last: uses everything above
 };
 
-DisplaySession::DisplaySession() : impl_(std::make_unique<Impl>()) {}
-DisplaySession::~DisplaySession() { stop(); }
-
-void DisplaySession::start(const RenderConfig& config, std::string& error) {
-    impl_->onStatus = onStatus;
-    impl_->onStats = onStats;
-    impl_->start(config, error);
-}
-
-void DisplaySession::stop() {
-    if (impl_) impl_->stop();
-}
-
-void DisplaySession::requestKeyframe() {
-    if (impl_) impl_->requestKeyframe();
-}
-
+DisplaySession::DisplaySession(std::function<void(const StreamStatus&)> onStatus,
+                               std::function<void(const StreamStats&)> onStats)
+    : impl_(std::make_unique<Impl>(std::move(onStatus), std::move(onStats))) {}
+DisplaySession::~DisplaySession() = default;
+void DisplaySession::start(const RenderConfig& config) { impl_->start(config); }
+void DisplaySession::stop() { impl_->stop(); }
+void DisplaySession::requestKeyframe() { impl_->requestKeyframe(); }
 StreamStatus DisplaySession::status() const { return impl_->status(); }
-StreamStats DisplaySession::stats() const { return impl_->stats(); }
 
 }  // namespace display

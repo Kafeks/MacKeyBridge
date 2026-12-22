@@ -177,7 +177,7 @@ constexpr uint8_t  kClipFlagImages = 0x02;
 constexpr uint32_t kClipMaxBytes  = 20u * 1024u * 1024u;
 
 constexpr uint8_t kFlagRepeat   = 0x01;
-constexpr size_t  kMaxEventSize = 10;
+constexpr size_t  kMaxEventSize = 18;
 
 // Total length in bytes (including the type byte) of an event, or 0 for an unknown type.
 inline size_t eventLength(uint8_t type) {
@@ -190,7 +190,7 @@ inline size_t eventLength(uint8_t type) {
         case kMouseWheel:  return 5;
         case kMouseButton: return 3;
         case kClipState:   return 2;  // protocol 3 only (checked by the server); CLIPBOARD has its own reader
-        case kDispStart:   return 10; // protocol 5, Mac -> server
+        case kDispStart:   return 18; // protocol 5, Mac -> server
         case kDispKeyframe:
         case kDispStop:    return 1;
         default:           return 0;
@@ -231,11 +231,7 @@ struct Config {
     bool clipboardSync = true;      // two-way clipboard sync with the Mac (text + images)
 
     // --- Virtual display (protocol 5) ---
-    bool displayEnabled = false;
-    uint32_t displayWidth = 1920;
-    uint32_t displayHeight = 1080;
-    uint32_t displayFps = 60;
-    uint32_t displayQuality = 1;
+    bool displayEnabled = false;    // the Mac may switch on an extra monitor and show it (mode chosen on the Mac)
 
     // --- Startup / misc ---
     bool minimizeToTray = true;
@@ -492,8 +488,8 @@ public:
     void sendDisplayStats(const display::StreamStats& stats);
 
     std::function<void()> onStatus;  // called from the network thread whenever the state changes
-    std::function<void()> onDisplayHello;
-    std::function<void(uint32_t width, uint32_t height, uint32_t fps, uint32_t quality, uint16_t udpPort)> onDisplayStart;
+    // Virtual display requests; called on the network thread, must not block. Set before start().
+    std::function<void(const display::RenderConfig&)> onDisplayStart;
     std::function<void()> onDisplayKeyframe;
     std::function<void()> onDisplayStop;
     // Clipboard contents from the Mac; called on the network thread.
@@ -721,10 +717,6 @@ bool Settings::load() {
         c.clipboardSync = B(L"Clipboard", L"sync", c.clipboardSync);
 
         c.displayEnabled = B(L"Display", L"enabled", c.displayEnabled);
-        c.displayWidth = (uint32_t)GetPrivateProfileIntW(L"Display", L"width", (int)c.displayWidth, P);
-        c.displayHeight = (uint32_t)GetPrivateProfileIntW(L"Display", L"height", (int)c.displayHeight, P);
-        c.displayFps = (uint32_t)GetPrivateProfileIntW(L"Display", L"fps", (int)c.displayFps, P);
-        c.displayQuality = (uint32_t)GetPrivateProfileIntW(L"Display", L"quality", (int)c.displayQuality, P);
 
         c.minimizeToTray = B(L"Startup", L"minimizeToTray", c.minimizeToTray);
         c.debug = B(L"Startup", L"debug", c.debug);
@@ -782,10 +774,6 @@ void Settings::save(const Config& c) const {
     putStr(P, L"Clipboard", L"sync", b(c.clipboardSync));
 
     putStr(P, L"Display", L"enabled", b(c.displayEnabled));
-    putInt(P, L"Display", L"width", (int)c.displayWidth);
-    putInt(P, L"Display", L"height", (int)c.displayHeight);
-    putInt(P, L"Display", L"fps", (int)c.displayFps);
-    putInt(P, L"Display", L"quality", (int)c.displayQuality);
 
     putStr(P, L"Startup", L"minimizeToTray", b(c.minimizeToTray));
     putStr(P, L"Startup", L"debug", b(c.debug));
@@ -1837,7 +1825,6 @@ void NetworkServer::serve(SOCKET s, const std::string& peer, uint8_t version) {
     std::thread writer(&NetworkServer::writerLoop, this, s);
     LOG_INFO("Connected to MacBook (%s, protocol %u%s)", peer.c_str(), (unsigned)version,
              version >= 3 ? "" : ", no clipboard sync - update the Mac app");
-    if (version >= 5 && onDisplayHello) onDisplayHello();
     notify();
 
     uint8_t ev[proto::kMaxEventSize];
@@ -1906,12 +1893,15 @@ void NetworkServer::serve(SOCKET s, const std::string& peer, uint8_t version) {
                 break;
             }
             case proto::kDispStart: {
-                const uint32_t w = (uint32_t)(ev[1] | (ev[2] << 8));
-                const uint32_t h = (uint32_t)(ev[3] | (ev[4] << 8));
-                const uint32_t fps = std::min<uint32_t>(ev[5], 120);
-                const uint32_t quality = std::min<uint32_t>(ev[6], 2);
-                const uint16_t udpPort = (uint16_t)(ev[8] | (ev[9] << 8));
-                if ((ev[7] & 0x01) && onDisplayStart) onDisplayStart(w, h, fps, quality, udpPort);
+                display::RenderConfig rc;
+                rc.width = (uint32_t)(ev[1] | (ev[2] << 8));
+                rc.height = (uint32_t)(ev[3] | (ev[4] << 8));
+                rc.fps = ev[5];
+                rc.quality = ev[6];
+                rc.peerIp = peer;
+                rc.peerPort = (uint16_t)(ev[8] | (ev[9] << 8));
+                std::copy(ev + 10, ev + 10 + rc.token.size(), rc.token.begin());
+                if ((ev[7] & 0x01) && onDisplayStart) onDisplayStart(rc);
                 break;
             }
             case proto::kDispKeyframe:
@@ -1989,8 +1979,11 @@ void NetworkServer::sendDisplayStatus(const display::StreamStatus& status) {
     const uint16_t h = (uint16_t)std::min<uint32_t>(status.height, 65535);
     const uint8_t state = (uint8_t)status.state;
     const uint8_t fps = (uint8_t)std::min<uint32_t>(status.fps, 255);
-    queueLocked({proto::kDispStatus, state, (uint8_t)(w & 0xFF), (uint8_t)(w >> 8), (uint8_t)(h & 0xFF),
-                 (uint8_t)(h >> 8), fps, 0, 0, 0});
+    const std::string text = status.message.substr(0, 200);
+    std::vector<uint8_t> msg = {proto::kDispStatus, state, (uint8_t)(w & 0xFF), (uint8_t)(w >> 8), (uint8_t)(h & 0xFF),
+                                (uint8_t)(h >> 8), fps, (uint8_t)text.size()};
+    msg.insert(msg.end(), text.begin(), text.end());
+    queueLocked(std::move(msg));
 }
 
 void NetworkServer::sendDisplayStats(const display::StreamStats& stats) {
@@ -2525,7 +2518,7 @@ struct ClipIn {
     std::vector<uint8_t> data;
 };
 
-enum : int { ID_ENABLE = 100, ID_DISABLE, ID_SETTINGS, ID_TEST, ID_AUTOSTART, ID_CLIPBOARD, ID_DISPLAY, ID_EXIT };
+enum : int { ID_ENABLE = 100, ID_DISABLE, ID_SETTINGS, ID_TEST, ID_AUTOSTART, ID_CLIPBOARD, ID_EXIT };
 
 enum : int {
     IDC_TAB = 200,
@@ -2533,7 +2526,7 @@ enum : int {
     IDC_LANG1, IDC_LANG2, IDC_LANG3, IDC_METHOD, IDC_CURLANG, IDC_DETECT,
     IDC_ADDR, IDC_PORT, IDC_SECRET, IDC_STATUS, IDC_LOCALIPS, IDC_CMDLINE,
     IDC_AUTOSTART, IDC_MINTRAY, IDC_DEBUG, IDC_CLIPSYNC, IDC_CLIPSTATUS,
-    IDC_DISPENABLE, IDC_DISPW, IDC_DISPH, IDC_DISPFPS, IDC_DISPQUAL, IDC_DISPSTATUS,
+    IDC_DISPENABLE, IDC_DISPSTATUS,
     IDC_SAVE, IDC_CLOSE, IDC_OPENTEST,
     IDC_DRYRUN, IDC_PHYS, IDC_DET, IDC_SCAN, IDC_VK, IDC_MAPPED, IDC_LOG
 };
@@ -2681,7 +2674,13 @@ void applyConfig() {
     auto c = Settings::instance().get();
     Log::setDebug(c->debug);
     S.net->setClipboardEnabled(c->clipboardSync);  // announced to the Mac (now, and on every new connection)
-    if (!c->displayEnabled && S.display) S.display->stop();
+    if (!c->displayEnabled && S.display && S.display->status().state != display::StreamState::Off) {
+        S.display->stop();
+        display::StreamStatus off;
+        off.state = display::StreamState::Error;
+        off.message = "Switched off in the Windows settings";
+        S.net->sendDisplayStatus(off);
+    }
     const std::string key = c->bindAddress + ":" + std::to_string(c->port) + "/" + c->secret;
     if (c->enabled) {
         if (!S.net->running() || key != S.lastNetKey) {
@@ -2766,10 +2765,6 @@ void loadUi(HWND h) {
     chk(IDC_DEBUG, c.debug);
     chk(IDC_CLIPSYNC, c.clipboardSync);
     chk(IDC_DISPENABLE, c.displayEnabled);
-    SetDlgItemTextW(h, IDC_DISPW, std::to_wstring(c.displayWidth).c_str());
-    SetDlgItemTextW(h, IDC_DISPH, std::to_wstring(c.displayHeight).c_str());
-    SetDlgItemTextW(h, IDC_DISPFPS, std::to_wstring(c.displayFps).c_str());
-    SendMessageW(GetDlgItem(h, IDC_DISPQUAL), CB_SETCURSEL, (WPARAM)std::min<uint32_t>(c.displayQuality, 2), 0);
 
     std::wstring ips;
     for (const auto& ip : S.ips) ips += (ips.empty() ? L"" : L", ") + widen(ip);
@@ -2832,11 +2827,6 @@ bool saveUi(HWND h) {
     c.clipboardSync = on(IDC_CLIPSYNC);
 
     c.displayEnabled = on(IDC_DISPENABLE);
-    c.displayWidth = (uint32_t)std::clamp(_wtoi(dlgText(h, IDC_DISPW).c_str()), 640, 7680);
-    c.displayHeight = (uint32_t)std::clamp(_wtoi(dlgText(h, IDC_DISPH).c_str()), 480, 4320);
-    c.displayFps = (uint32_t)std::clamp(_wtoi(dlgText(h, IDC_DISPFPS).c_str()), 30, 120);
-    c.displayQuality = (uint32_t)SendMessageW(GetDlgItem(h, IDC_DISPQUAL), CB_GETCURSEL, 0, 0);
-    if (c.displayQuality > 2) c.displayQuality = 1;
 
     setAutostart(on(IDC_AUTOSTART));
     Settings::instance().set(c);  // saves + applyConfig()
@@ -2928,11 +2918,20 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             check(2, L"Sync the clipboard with the Mac (text and images, both directions)", IDC_CLIPSYNC, 322);
             label(2, L"", 24, 350, 490, 20, IDC_CLIPSTATUS);
 
-            // --- page 3: Startup
-            check(3, L"Start with Windows", IDC_AUTOSTART, 52);
-            check(3, L"Start minimized to the tray (no window at startup)", IDC_MINTRAY, 80);
-            check(3, L"Debug mode (log every key event)", IDC_DEBUG, 108);
-            label(3, L"Log file: %APPDATA%\\MacKeyBridge\\log.txt", 24, 150, 490);
+            // --- page 3: Display
+            check(3, L"Let the Mac show an extra Windows monitor (virtual display)", IDC_DISPENABLE, 52);
+            label(3, L"", 24, 84, 490, 40, IDC_DISPSTATUS);
+            label(3, L"Needs the Virtual Display Driver and the MacKeyBridge display helper, see README. Resolution, "
+                     L"refresh rate and quality are chosen in the Mac app (Displays tab), which also starts and stops "
+                     L"the monitor.",
+                  24, 136, 486, 60);
+            label(3, L"The picture is not encrypted: use a trusted network.", 24, 204, 490);
+
+            // --- page 4: Startup
+            check(4, L"Start with Windows", IDC_AUTOSTART, 52);
+            check(4, L"Start minimized to the tray (no window at startup)", IDC_MINTRAY, 80);
+            check(4, L"Debug mode (log every key event)", IDC_DEBUG, 108);
+            label(4, L"Log file: %APPDATA%\\MacKeyBridge\\log.txt", 24, 150, 490);
 
             // --- buttons (always visible)
             ctl(h, L"BUTTON", L"Keyboard Test...", BS_PUSHBUTTON | WS_TABSTOP, 16, 398, 140, 30, IDC_OPENTEST);
@@ -3222,11 +3221,13 @@ LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 namespace UI {
 
-int run(HINSTANCE inst, LanguageManager& lang, KeyboardManager& kb, NetworkServer& net, bool showSettings) {
+int run(HINSTANCE inst, LanguageManager& lang, KeyboardManager& kb, NetworkServer& net,
+        display::DisplaySession& display, bool showSettings) {
     S.inst = inst;
     S.lang = &lang;
     S.kb = &kb;
     S.net = &net;
+    S.display = &display;
     S.dpi = (int)GetDpiForSystem();
     S.white = (HBRUSH)GetStockObject(WHITE_BRUSH);
     const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));  // WIC: clipboard images
@@ -3323,7 +3324,27 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         NetworkServer net(kb);
         // First run: show the settings window so the user can see the secret and the connect command.
         const bool showSettings = !hadSettings || !Settings::instance().get()->minimizeToTray;
-        rc = UI::run(inst, lang, kb, net, showSettings);
+        display::DisplaySession display(
+            [&net](const display::StreamStatus& s) {
+                if (s.state == display::StreamState::Error) LOG_WARN("Virtual display: %s", s.message.c_str());
+                else if (s.state == display::StreamState::Streaming)
+                    LOG_INFO("Virtual display: streaming %ux%u @%u", s.width, s.height, s.fps);
+                net.sendDisplayStatus(s);
+            },
+            [&net](const display::StreamStats& s) { net.sendDisplayStats(s); });
+        net.onDisplayStart = [&net, &display](const display::RenderConfig& c) {
+            if (Settings::instance().get()->displayEnabled) {
+                display.start(c);
+                return;
+            }
+            display::StreamStatus off;
+            off.state = display::StreamState::Error;
+            off.message = "Switch it on in the Windows app: Settings - Display";
+            net.sendDisplayStatus(off);
+        };
+        net.onDisplayKeyframe = [&display] { display.requestKeyframe(); };
+        net.onDisplayStop = [&display] { display.stop(); };
+        rc = UI::run(inst, lang, kb, net, display, showSettings);  // stops the server before it returns
     }
 
     LOG_INFO("MacKeyBridge exited");

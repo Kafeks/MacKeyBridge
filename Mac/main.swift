@@ -16,10 +16,11 @@ func say(_ s: String) {
     DispatchQueue.main.async { gLogSink?(s) }
 }
 
-// MARK: - Protocol constants (version 4; versions 3 and 2 are still spoken with older Windows apps)
+// MARK: - Protocol constants (version 5; versions 4 to 2 are still spoken with older Windows apps)
 
 let protoVersionV4: UInt8 = 4
-let protoVersion: UInt8 = protoVersionV4
+let protoVersionDisplay: UInt8 = 5
+let protoVersion: UInt8 = protoVersionDisplay
 let protoVersionLegacy: UInt8 = 2
 let pktChallenge: UInt8 = 0x01
 let pktAuth: UInt8 = 0x02
@@ -50,19 +51,21 @@ let pktHostInfo: UInt8 = 0x40
 let hostInfoMaxBytes = 255
 
 // Protocol 5 (display streaming extension, backward compatible):
-//   0x50 DISP_STATUS [type][state][w lo][w hi][h lo][h hi][fps][udpPort lo][udpPort hi][tokenLen][token...]
+//   Win -> Mac:
+//   0x50 DISP_STATUS [type][state][w lo][w hi][h lo][h hi][fps][len][UTF-8 error text]
 //        state: 0=off,1=starting,2=streaming,3=error
-//   0x53 DISP_STOP   [type]
 //   0x54 DISP_STATS  [type][fps][kbps lo][kbps hi][encMs][drop lo][drop hi][rttMs lo][rttMs hi]
 //   Mac -> Win:
-//   0x51 DISP_START  [type][w lo][w hi][h lo][h hi][fps][quality][flags][udpPort lo][udpPort hi]
-//        flags bit0=enable, bit1=fullscreen requested by mac viewer
+//   0x51 DISP_START  [type][w lo][w hi][h lo][h hi][fps][quality][flags][udpPort lo][udpPort hi][token 8 bytes]
+//        flags bit0=enable; the token is random and precedes every video datagram
 //   0x52 DISP_KEYFRAME [type]
+//   0x53 DISP_STOP   [type]
 let pktDispStatus: UInt8 = 0x50
 let pktDispStart: UInt8 = 0x51
 let pktDispKeyframe: UInt8 = 0x52
 let pktDispStop: UInt8 = 0x53
 let pktDispStats: UInt8 = 0x54
+let displayTokenLength = 8
 
 enum DisplayStreamState: UInt8, Equatable {
     case off = 0
@@ -76,8 +79,6 @@ struct DisplayStatus: Equatable {
     var width: UInt16
     var height: UInt16
     var fps: UInt8
-    var udpPort: UInt16
-    var token: Data
     var message: String = ""
 }
 
@@ -106,22 +107,20 @@ func clipboardPacket(kind: UInt8, payload: Data) -> [UInt8] {
     return b
 }
 
-func displayStartPacket(width: Int, height: Int, fps: Int, quality: UInt8, enable: Bool, fullscreen: Bool, udpPort: UInt16) -> [UInt8] {
-    let w = UInt16(max(320, min(width, 7680)))
-    let h = UInt16(max(240, min(height, 4320)))
-    let f = UInt8(max(1, min(fps, 120)))
-    var flags: UInt8 = 0
-    if enable { flags |= 0x01 }
-    if fullscreen { flags |= 0x02 }
+func displayStartPacket(width: Int, height: Int, fps: Int, quality: UInt8, udpPort: UInt16, token: Data) -> [UInt8] {
+    precondition(token.count == displayTokenLength)
+    let w = UInt16(max(640, min(width, 7680)))
+    let h = UInt16(max(480, min(height, 4320)))
+    let f = UInt8(max(30, min(fps, 120)))
     return [
         pktDispStart,
         UInt8(w & 0xFF), UInt8(w >> 8),
         UInt8(h & 0xFF), UInt8(h >> 8),
         f,
         quality,
-        flags,
+        0x01,
         UInt8(udpPort & 0xFF), UInt8(udpPort >> 8),
-    ]
+    ] + token
 }
 
 func displayKeyframePacket() -> [UInt8] { [pktDispKeyframe] }
@@ -179,27 +178,25 @@ struct PeerFrameParser {
                 out.append(.hostInfo(name))
                 pos += 2 + len
             } else if type == pktDispStatus {
-                guard avail >= 10 else { break }
+                guard avail >= 8 else { break }
                 let state = DisplayStreamState(rawValue: buf[pos + 1]) ?? .error
                 let w = UInt16(buf[pos + 2]) | UInt16(buf[pos + 3]) << 8
                 let h = UInt16(buf[pos + 4]) | UInt16(buf[pos + 5]) << 8
                 let fps = buf[pos + 6]
-                let udpPort = UInt16(buf[pos + 7]) | UInt16(buf[pos + 8]) << 8
-                let tokenLen = Int(buf[pos + 9])
-                guard tokenLen <= 256 else { throw Failure.tooLarge(tokenLen) }
-                guard avail >= 10 + tokenLen else { break }
-                let token = Data(buf[(pos + 10)..<(pos + 10 + tokenLen)])
-                out.append(.displayStatus(DisplayStatus(state: state, width: w, height: h, fps: fps, udpPort: udpPort, token: token)))
-                pos += 10 + tokenLen
+                let len = Int(buf[pos + 7])
+                guard avail >= 8 + len else { break }
+                let text = String(decoding: buf[(pos + 8)..<(pos + 8 + len)], as: UTF8.self)
+                out.append(.displayStatus(DisplayStatus(state: state, width: w, height: h, fps: fps, message: text)))
+                pos += 8 + len
             } else if type == pktDispStats {
-                guard avail >= 10 else { break }
+                guard avail >= 9 else { break }
                 let fps = buf[pos + 1]
                 let kbps = UInt16(buf[pos + 2]) | UInt16(buf[pos + 3]) << 8
                 let encMs = buf[pos + 4]
                 let dropped = UInt16(buf[pos + 5]) | UInt16(buf[pos + 6]) << 8
                 let rttMs = UInt16(buf[pos + 7]) | UInt16(buf[pos + 8]) << 8
                 out.append(.displayStats(DisplayStats(fps: fps, bitrateKbps: kbps, encodeMs: encMs, droppedFrames: dropped, rttMs: rttMs)))
-                pos += 10
+                pos += 9
             } else {
                 throw Failure.unknownType(type)
             }
@@ -331,7 +328,7 @@ final class Prefs {
         set { d.set(newValue, forKey: "displayFullscreen") }
     }
     var displayQuality: Int {
-        get { let v = d.integer(forKey: "displayQuality"); return v == 0 ? 1 : v } // 0=low,1=balanced,2=high
+        get { (d.object(forKey: "displayQuality") as? Int) ?? 1 } // 0=low,1=balanced,2=high
         set { d.set(newValue, forKey: "displayQuality") }
     }
     var displayFps: Int {
@@ -2000,6 +1997,40 @@ func runSelfTests() -> Int32 {
     fp = PeerFrameParser()
     let hostWhole = (try? fp.feed(hostFrame)) ?? []
     check("host info frame round-trips", hostWhole == [.hostInfo("DESKTOP-TEST")])
+
+    // 16: virtual display (protocol 5).
+    let dispToken = Data([1, 2, 3, 4, 5, 6, 7, 8])
+    check("DISP_START layout", displayStartPacket(width: 1920, height: 1080, fps: 60, quality: 2, udpPort: 0x1234, token: dispToken)
+          == [0x51, 0x80, 0x07, 0x38, 0x04, 60, 2, 1, 0x34, 0x12, 1, 2, 3, 4, 5, 6, 7, 8])
+    fp = PeerFrameParser()
+    let errText = Array("no driver".utf8)
+    let dispFrames: [UInt8] = [pktDispStatus, 2, 0x80, 0x07, 0x38, 0x04, 60, 0]
+        + [pktDispStats, 59, 0x40, 0x1F, 4, 1, 0, 0, 0]
+        + [pktDispStatus, 3, 0, 0, 0, 0, 0, UInt8(errText.count)] + errText + [pktPing, pingFlagReply, 1, 0]
+    var dispOut: [PeerMessage] = []
+    for b in dispFrames { dispOut += (try? fp.feed([b])) ?? [] }
+    check("display status, stats and error text keep the stream in step", dispOut == [
+        .displayStatus(DisplayStatus(state: .streaming, width: 1920, height: 1080, fps: 60)),
+        .displayStats(DisplayStats(fps: 59, bitrateKbps: 8000, encodeMs: 4, droppedFrames: 1, rttMs: 0)),
+        .displayStatus(DisplayStatus(state: .error, width: 0, height: 0, fps: 0, message: "no driver")),
+        .ping(flag: pingFlagReply, sequence: 1)])
+    func part(_ id: UInt32, _ i: UInt16, _ n: UInt16, _ bytes: [UInt8]) -> DisplayVideoPacket {
+        let p = DisplayVideoPacket(frameId: id, fragmentIndex: i, fragmentCount: n, flags: 1, streamId: 0, timestampUs: 7, payload: Data(bytes))
+        return DisplayVideoPacket.decode(p.encode())!
+    }
+    let joiner = FrameReassembler()
+    check("video fragments are joined in any order", joiner.ingest(part(5, 1, 2, [3]), now: 0) == nil
+          && joiner.ingest(part(5, 1, 2, [3]), now: 0) == nil && joiner.ingest(part(5, 0, 2, [1, 2]), now: 0.1)?.data == Data([1, 2, 3]))
+    check("an incomplete frame is forgotten", joiner.ingest(part(6, 0, 2, [1]), now: 1) == nil
+          && joiner.ingest(part(6, 1, 2, [2]), now: 2) == nil)
+    var gate = FrameGate()
+    check("video starts at a keyframe", gate.check(id: 0, keyframe: false) == .needKeyframe && gate.check(id: 1, keyframe: true) == .decode
+          && gate.check(id: 2, keyframe: false) == .decode)
+    check("a lost frame waits for a keyframe", gate.check(id: 4, keyframe: false) == .needKeyframe
+          && gate.check(id: 5, keyframe: false) == .needKeyframe && gate.check(id: 6, keyframe: true) == .decode
+          && gate.check(id: 3, keyframe: false) == .stale && gate.check(id: 7, keyframe: false) == .decode)
+    check("start codes of 3 and 4 bytes", annexBToNalUnits(Data([0, 0, 0, 1, 0x67, 9, 0, 0, 1, 0x68, 0, 0, 0, 1, 0x65, 0, 0, 2]))
+          == [Data([0x67, 9]), Data([0x68]), Data([0x65, 0, 0, 2])])
     fp = PeerFrameParser()
     var hostPieces: [PeerMessage] = []
     for i in stride(from: 0, to: hostFrame.count, by: 2) {
@@ -2133,6 +2164,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: lifecycle
 
+    private var displayStart: DispatchWorkItem?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // A previous instance that was killed while forwarding may have left the cursor detached: re-attach it.
         CGAssociateMouseAndMouseCursorPosition(1)
@@ -2161,7 +2194,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // Immediately, on the link thread: losing the connection must never leave the Mac captured.
             if st != .connected { gFwd.stop(reason: "connection to Windows lost") }
             gClip.linkStateChanged(st)
-            DispatchQueue.main.async { self?.refreshUI() }
+            DispatchQueue.main.async {
+                self?.displayLinkChanged(connected: st == .connected)
+                self?.refreshUI()
+            }
         }
         gLink.onMessage = { [weak self] m in
             gClip.handle(m)
@@ -2169,8 +2205,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case .displayStatus(let s):
                 DispatchQueue.main.async { [weak self] in
                     self?.model.updateDisplay(status: s)
-                    if s.state == .streaming && self?.model.displayEnabled == true { self?.requestDisplayStart() }
-                    if s.state == .off || s.state == .error { gDisplay.stop() }
+                    if s.state == .error {
+                        say("Virtual display: \(s.message)")
+                        gDisplay.stop()
+                    }
                 }
             case .displayStats(let s):
                 DispatchQueue.main.async { [weak self] in self?.model.updateDisplay(stats: s) }
@@ -2180,9 +2218,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         gFwd.onChange = { [weak self] in self?.refreshUI() }
         gClip.onUpdate = { [weak self] in self?.refreshUI() }
         gClip.onTransfer = { [weak self] t in self?.model.clipboardTransferred(t) }
-        gDisplay.onStats = { [weak self] s in DispatchQueue.main.async { self?.model.updateDisplay(viewer: s) } }
+        gDisplay.onStats = { [weak self] s in self?.model.updateDisplay(viewer: s) }
+        gDisplay.onNeedKeyframe = { gLink.enqueue(displayKeyframePacket()) }
+        gDisplay.onClosed = { [weak self] in self?.model.displayEnabled = false }
         gClip.start()
-        if prefs.displayEnabled { requestDisplayStart() }
 
         // Release the mouse whenever the Mac goes away from the user: sleep, screen sleep, fast user switching.
         let wsCenter = NSWorkspace.shared.notificationCenter
@@ -2408,29 +2447,49 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: display streaming
 
+    /// Starts the stream, or restarts it with the current settings. Several changes in a row cause one restart.
     func requestDisplayStart() {
-        guard gLink.currentState == .connected else {
-            DispatchQueue.main.async { gDisplay.setStatus("Connect the PC first") }
+        displayStart?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.startDisplay() }
+        displayStart = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    private func startDisplay() {
+        guard model.displayEnabled, gLink.currentState == .connected else { return }
+        guard gLink.peerProtocol >= protoVersionDisplay else {
+            displayFailed("Update MacKeyBridge.exe: this version has no virtual display")
             return
         }
-        DispatchQueue.main.async { [self] in
-            let port: UInt16
-            do {
-                port = try gDisplay.start(token: Data(), fullscreen: model.displayFullscreen, title: "MacKeyBridge Display")
-            } catch {
-                model.updateDisplay(status: DisplayStatus(state: .error, width: 0, height: 0, fps: 0, udpPort: 0, token: Data(), message: error.localizedDescription))
-                return
-            }
-            let q = UInt8(clamping: model.displayQuality)
-            gLink.enqueue(displayStartPacket(width: model.displayWidth, height: model.displayHeight,
-                                             fps: model.displayFps, quality: q, enable: true,
-                                             fullscreen: model.displayFullscreen, udpPort: port))
+        let token = Data((0..<displayTokenLength).map { _ in UInt8.random(in: 0...255) })
+        do {
+            let port = try gDisplay.start(token: token, fullscreen: model.displayFullscreen, title: "MacKeyBridge Display")
+            gLink.enqueue(displayStartPacket(width: model.displayWidth, height: model.displayHeight, fps: model.displayFps,
+                                             quality: UInt8(clamping: model.displayQuality), udpPort: port, token: token))
+        } catch {
+            displayFailed(error.localizedDescription)
         }
     }
 
-    func stopDisplayViewer() {
+    private func displayFailed(_ message: String) {
+        say("Virtual display: \(message)")
+        model.updateDisplay(status: DisplayStatus(state: .error, width: 0, height: 0, fps: 0, message: message))
+    }
+
+    func stopDisplay() {
+        displayStart?.cancel()
         gDisplay.stop()
-        if gLink.currentState == .connected { gLink.enqueue(displayStopPacket()) }
+        if gLink.peerProtocol >= protoVersionDisplay { gLink.enqueue(displayStopPacket()) }
+    }
+
+    private func displayLinkChanged(connected: Bool) {
+        if connected {
+            if model.displayEnabled { requestDisplayStart() }
+        } else {
+            displayStart?.cancel()
+            gDisplay.stop()
+            model.updateDisplay(status: DisplayStatus(state: .off, width: 0, height: 0, fps: 0))
+        }
     }
 
     // MARK: permissions

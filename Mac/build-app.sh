@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds MacKeyBridge.app from main.swift, Clipboard.swift, KeyboardMapping.swift, Diagnostics.swift and UI.swift (needs the Xcode command line tools: xcode-select --install).
+# Builds MacKeyBridge.app from main.swift, Clipboard.swift, KeyboardMapping.swift, Diagnostics.swift, DisplayProtocol.swift, DisplayViewer.swift and UI.swift (needs the Xcode command line tools: xcode-select --install).
 # Usage:  chmod +x build-app.sh && ./build-app.sh
 set -e
 cd "$(dirname "$0")"
@@ -27,7 +27,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>MacKeyBridge connects to your Windows PC on the local network to send keyboard and trackpad input and to sync the clipboard.</string>
+    <string>MacKeyBridge connects to your Windows PC on the local network to send keyboard and trackpad input, to sync the clipboard and to show a Windows monitor.</string>
 </dict>
 </plist>
 PLIST

@@ -46,13 +46,13 @@ Mac clipboard            <--------------- clipboard sync (both ways) -----------
 Open the **x64 Native Tools Command Prompt for VS 2022** in the `Windows` folder:
 
 ```bat
-cl /std:c++20 /O2 /EHsc /utf-8 MacKeyBridge.cpp
+cl /std:c++20 /O2 /EHsc /utf-8 MacKeyBridge.cpp Display\Capture.cpp Display\DisplaySession.cpp Display\Encoder.cpp Display\H264.cpp Display\Protocol.cpp Display\VirtualDisplay.cpp
 ```
 
 MinGW-w64 alternative:
 
 ```bat
-g++ -std=c++20 -O2 -static -mwindows MacKeyBridge.cpp -o MacKeyBridge.exe -lws2_32 -lbcrypt -lgdi32 -lcomctl32 -lshell32 -ladvapi32 -luser32 -lole32
+g++ -std=c++20 -O2 -static -mwindows MacKeyBridge.cpp Display/Capture.cpp Display/DisplaySession.cpp Display/Encoder.cpp Display/H264.cpp Display/Protocol.cpp Display/VirtualDisplay.cpp -o MacKeyBridge.exe -lws2_32 -lbcrypt -lgdi32 -lcomctl32 -lshell32 -ladvapi32 -luser32 -lole32 -loleaut32 -lmfplat -lmfuuid -lstrmiids -lwinmm
 ```
 
 Run `MacKeyBridge.exe`. The settings window shows the **port** (47800), the **secret** and a ready-to-copy command for the Mac. A tray icon appears.
@@ -67,7 +67,7 @@ netsh advfirewall firewall add rule name="MacKeyBridge" dir=in action=allow prot
 
 ```bash
 cd Mac
-swiftc -O main.swift Clipboard.swift KeyboardMapping.swift Diagnostics.swift UI.swift -o MacKeyBridge && ./MacKeyBridge
+swiftc -O main.swift Clipboard.swift KeyboardMapping.swift Diagnostics.swift DisplayProtocol.swift DisplayViewer.swift UI.swift -o MacKeyBridge && ./MacKeyBridge
 ```
 
 A window opens. In the **Connection** section enter the PC's **IP address** (its IPv4 address in your home network, `ipconfig` on the PC, e.g. `192.168.x.x` - not a VPN address), the **port** (47800) and the **secret** from the Windows settings, then click **Connect**. The settings are remembered.
@@ -97,7 +97,7 @@ Tap **Fn** to switch the Windows layout. Trackpad: move = pointer, tap or click 
 
 ## The Mac window
 
-The window is written in SwiftUI (macOS 12+), supports the built-in themes and Liquid Glass toggle, and stays in the menu bar when closed. The main view has tabs: **Connect**, **Keyboard**, **Trackpad**, **Clipboard**, **Look**, **More** and **Diagnostics**. The sections below describe the classic settings layout; the same controls live in those tabs. From top to bottom:
+The window is written in SwiftUI (macOS 12+), supports the built-in themes and Liquid Glass toggle, and stays in the menu bar when closed. The main view has tabs: **Connect**, **Keyboard**, **Trackpad**, **Clipboard**, **Displays**, **Look**, **More** and **Diagnostics**. The sections below describe the classic settings layout; the same controls live in those tabs. From top to bottom:
 
 | Section | What it shows / does |
 |---|---|
@@ -145,6 +145,26 @@ How it works:
 - Large images are sent over the same connection as the input events, so key presses typed during a multi-megabyte transfer arrive after it (a few hundred ms on a normal Wi-Fi).
 
 With an older `MacKeyBridge.exe` (protocol 2) the Mac app connects with protocol 2 automatically: keyboard and trackpad work, the clipboard section says *Update MacKeyBridge.exe*. An older Mac app still connects to the new `MacKeyBridge.exe` the same way.
+
+## Virtual display (experimental)
+
+Windows gets an extra monitor and the Mac shows it in a window (full screen by default). Move Windows windows onto it as onto any second monitor. **The Windows side has not been tested on a real PC yet.**
+
+Setup on the PC, once:
+
+1. Install the [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (a separate project). MacKeyBridge writes its `vdd_settings.xml`; your original is kept as `vdd_settings.before-mackeybridge.xml`.
+2. Build the helper service in the `Windows` folder. Switching a driver on and off needs administrator rights, and the service has them so that `MacKeyBridge.exe` does not have to:
+
+   ```bat
+   cl /std:c++20 /O2 /EHsc /utf-8 Display\HelperService.cpp /Fe:MacKeyBridgeDisplayHelper.exe
+   ```
+
+3. In a command prompt **as administrator** run `MacKeyBridgeDisplayHelper.exe --install`. It copies itself to `Program Files\MacKeyBridge` and starts. `--uninstall` removes the service.
+4. Tick *Settings -> Display -> Let the Mac show an extra Windows monitor*.
+
+Then switch on **Displays** on the Mac. Resolution, refresh rate and quality (4 / 8 / 16 Mbit/s) are chosen there. `Esc` or closing the window ends the stream and removes the monitor; while forwarding is on, `Esc` goes to the PC, so press the hotkey first. If the macOS firewall is on, allow incoming connections for MacKeyBridge: the video arrives over UDP.
+
+How it works: the monitor is copied with GDI, encoded as H.264 by the graphics card (or by Microsoft's software encoder if that fails) and sent as UDP datagrams on a separate socket, so video never delays key presses. After a lost packet the Mac skips frames until the keyframe it asked for arrives.
 
 ## Mouse forwarding: how it works
 
@@ -375,8 +395,10 @@ It checks the swipe recognizer (both directions, vertical scroll, small movement
 | `nc` says `timed out` / `No route to host` | Add the firewall rule above (or set the Windows network to Private); allow **Local Network** for your terminal in macOS; make sure both devices are on the same subnet and the Wi-Fi has no client isolation. |
 | IP starts with `26.` or `25.` | That is a VPN address (Radmin VPN / Hamachi). Use the `192.168.x.x` / `10.x.x.x` address of your home network. |
 | `Wrong secret` | Copy the secret from the Windows settings window. |
-| `Version mismatch` | The Mac app speaks protocol 3 and falls back to 2 by itself; this message means the two are further apart. Update both `MacKeyBridge.cpp` (rebuild the exe) and the Mac app. |
+| `Version mismatch` | The Mac app speaks protocol 5 and falls back to 2 by itself; this message means the two are further apart. Update both `MacKeyBridge.cpp` (rebuild the exe) and the Mac app. |
 | Clipboard section says *Update MacKeyBridge.exe* | The PC runs an older exe (protocol 2): rebuild it from this `MacKeyBridge.cpp`. |
+| Displays tab: *helper is not running* / *driver is not installed* | Do the setup in [Virtual display](#virtual-display-experimental). |
+| Displays tab: *Streaming*, but the window says *Waiting for video…* | The UDP video does not arrive: allow incoming connections for MacKeyBridge in the macOS firewall, and check that no VPN is between the computers. |
 | Clipboard section says *Off in the Windows settings* | Tick *Sync the clipboard with the Mac* in the Windows settings (Connection tab) or in the tray menu. |
 | Copied text does not arrive | The log on both sides says why (marked private by a password manager, files, over 20 MB). Images need *Include images* on the Mac. |
 | *Start forwarding* is disabled / the window says a permission is missing | Grant **both** Accessibility and Input Monitoring (see [Permissions](#permissions-macos)). It activates by itself; if not, restart the app. After a rebuild, remove and re-add the entries or use `tccutil reset` (see above). |
@@ -400,7 +422,7 @@ Log file: `%APPDATA%\MacKeyBridge\log.txt` (enable *Debug mode* to log every key
 ## Security
 
 - Every connection is authenticated with an HMAC-SHA256 challenge-response using the shared secret (the secret is never sent over the network).
-- **Key presses and clipboard contents are not encrypted.** Anyone who can sniff your network can read what you type and copy, including passwords. Use a trusted network, or a VPN such as Tailscale and connect through its address. Clipboard sync skips content that password managers mark as private, and can be switched off on either side.
+- **Key presses, clipboard contents and the virtual display picture are not encrypted.** Anyone who can sniff your network can read what you type and copy, including passwords. Use a trusted network, or a VPN such as Tailscale and connect through its address. Clipboard sync skips content that password managers mark as private, and can be switched off on either side.
 - Anyone who knows the secret and can reach the port can type on your PC. Keep the secret private and do not commit `settings.ini` to a repository.
 
 ## Limitations
@@ -419,9 +441,9 @@ Log file: `%APPDATA%\MacKeyBridge\log.txt` (enable *Debug mode* to log every key
 - The Mac client stores its settings, including the secret, in the app's preferences (`UserDefaults`) in plain text.
 - Clipboard sync covers text and images only (no files, no rich text formatting); one item at a time, up to 20 MB.
 
-## Protocol (version 4)
+## Protocol (version 5)
 
-After the TCP connection the server sends a 16-byte challenge; the client answers with `HMAC-SHA256(secret, nonce)` and the protocol version; the server replies `AUTH_OK` or `AUTH_FAIL` + reason (1 wrong secret, 2 version mismatch). The server accepts versions 2–4; the client offers 4 and steps down to 3, then 2, when an older server answers *version mismatch*. Version 3 adds clipboard sync; version 4 adds hostname information and sequence-numbered heartbeat replies. Then the client sends events; the first byte is the type and fixes the length:
+After the TCP connection the server sends a 16-byte challenge; the client answers with `HMAC-SHA256(secret, nonce)` and the protocol version; the server replies `AUTH_OK` or `AUTH_FAIL` + reason (1 wrong secret, 2 version mismatch). The server accepts versions 2–5; the client offers 5 and steps down one by one to 2 when an older server answers *version mismatch*. Version 3 adds clipboard sync; version 4 adds hostname information and sequence-numbered heartbeat replies; version 5 adds the virtual display. Then the client sends events; the first byte is the type and fixes the length:
 
 ```
 0x10 KEY_DOWN     [type][flags][code lo][code hi]       4 bytes (flags bit 0 = auto-repeat)
@@ -438,6 +460,19 @@ protocol 3 only, both directions:
 
 protocol 4 only, server to client:
 0x40 HOST_INFO    [type][len u8][UTF-8 hostname]         2 + len bytes, len <= 255
+
+protocol 5 only, client to server:
+0x51 DISP_START    [type][w u16][h u16][fps][quality][flags][udp port u16][token 8]   18 bytes, flags bit 0 = on
+0x52 DISP_KEYFRAME [type]                                1 byte
+0x53 DISP_STOP     [type]                                1 byte
+
+protocol 5 only, server to client:
+0x50 DISP_STATUS  [type][state][w u16][h u16][fps][len u8][UTF-8 error]   8 + len bytes, state 0 off 1 starting 2 streaming 3 error
+0x54 DISP_STATS   [type][fps][kbit/s u16][encode ms][dropped u16][rtt ms u16]          9 bytes
+
+video, UDP, server to the port in DISP_START:
+[token 8]["VM"][version 1][flags][stream][0][frame u32][fragment u16][fragments u16][time us u64][len u16][payload]
+flags bit 0 = keyframe; the fragments of a frame joined together are one H.264 access unit (Annex B)
 ```
 
 All integers are little-endian. Each side sends `CLIP_STATE` right after the handshake and whenever its setting changes, and sends `CLIPBOARD` only while the other side has announced *sync on*. A v4 server sends `HOST_INFO` once after a successful handshake. Unknown heartbeat flags are ignored for compatibility; only exact request frames are answered, so two peers cannot start a reply loop.

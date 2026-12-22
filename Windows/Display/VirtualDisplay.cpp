@@ -1,303 +1,169 @@
-#include "HelperProtocol.hpp"
 #include "VirtualDisplay.hpp"
 
-#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #include <windows.h>
-#include <winreg.h>
 
 #include <algorithm>
-#include <cctype>
 #include <cwctype>
-#include <cstring>
-#include <string>
 #include <vector>
 
 namespace display {
 namespace {
 
-DisplayConfig g_lastConfig{};
-bool g_hasLastConfig = false;
-
-std::wstring widen(const std::string& s) {
-    if (s.empty()) return {};
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
-    if (len <= 0) return {};
-    std::wstring out((size_t)len, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), out.data(), len);
-    return out;
+bool containsInsensitive(std::wstring haystack, std::wstring needle) {
+    auto lower = [](std::wstring& s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) { return (wchar_t)towlower(c); });
+    };
+    lower(haystack);
+    lower(needle);
+    return haystack.find(needle) != std::wstring::npos;
 }
 
-std::string narrow(const std::wstring& s) {
-    if (s.empty()) return {};
-    int len = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0, nullptr, nullptr);
-    if (len <= 0) return {};
-    std::string out((size_t)len, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), out.data(), len, nullptr, nullptr);
-    return out;
-}
-
-std::wstring lower(std::wstring s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) {
-        return (wchar_t)towlower(c);
-    });
-    return s;
-}
-
-bool containsInsensitive(const std::wstring& haystack, const wchar_t* needle) {
-    return lower(haystack).find(lower(needle)) != std::wstring::npos;
-}
-
-void putU32LE(std::vector<uint8_t>& b, uint32_t v) {
+void put16(std::vector<uint8_t>& b, uint16_t v) {
     b.push_back((uint8_t)(v & 0xFF));
-    b.push_back((uint8_t)((v >> 8) & 0xFF));
-    b.push_back((uint8_t)((v >> 16) & 0xFF));
-    b.push_back((uint8_t)((v >> 24) & 0xFF));
+    b.push_back((uint8_t)(v >> 8));
 }
 
-void putU16LE(std::vector<uint8_t>& b, uint16_t v) {
-    b.push_back((uint8_t)(v & 0xFF));
-    b.push_back((uint8_t)((v >> 8) & 0xFF));
+void put32(std::vector<uint8_t>& b, uint32_t v) {
+    put16(b, (uint16_t)(v & 0xFFFF));
+    put16(b, (uint16_t)(v >> 16));
 }
 
-uint16_t getU16LE(const uint8_t* p) {
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
-}
-
-bool writeAll(HANDLE h, const void* data, DWORD size) {
-    const uint8_t* p = static_cast<const uint8_t*>(data);
+bool readReply(HANDLE h, uint8_t* p, DWORD size, DWORD timeoutMs) {
     DWORD total = 0;
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
     while (total < size) {
-        DWORD wrote = 0;
-        if (!WriteFile(h, p + total, size - total, &wrote, nullptr) || wrote == 0) return false;
-        total += wrote;
-    }
-    return true;
-}
-
-bool readAll(HANDLE h, void* data, DWORD size, DWORD timeoutMs) {
-    uint8_t* p = static_cast<uint8_t*>(data);
-    DWORD total = 0;
-    DWORD start = GetTickCount();
-    while (total < size) {
-        DWORD elapsed = GetTickCount() - start;
-        if (elapsed >= timeoutMs) return false;
-        DWORD avail = 0;
+        DWORD avail = 0, got = 0;
         if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) return false;
         if (avail == 0) {
+            if (GetTickCount64() >= deadline) return false;
             Sleep(10);
             continue;
         }
-        DWORD want = size - total;
-        if (want > avail) want = avail;
-        DWORD got = 0;
-        if (!ReadFile(h, p + total, want, &got, nullptr) || got == 0) return false;
+        if (!ReadFile(h, p + total, std::min(size - total, avail), &got, nullptr) || got == 0) return false;
         total += got;
     }
     return true;
 }
 
-std::string resultMessage(helper::Result r) {
+const char* resultMessage(uint16_t r) {
     switch (r) {
-        case helper::Result::Ok: return {};
-        case helper::Result::Malformed: return "helper protocol error";
-        case helper::Result::UnsupportedVersion: return "helper protocol version mismatch";
-        case helper::Result::UnknownCommand: return "helper unknown command";
-        case helper::Result::OutOfRange: return "display config out of range";
-        case helper::Result::DriverMissing: return "virtual display driver not installed";
-        case helper::Result::DeviceControlFailed: return "virtual display device control failed";
-        case helper::Result::ConfigWriteFailed: return "failed to write virtual display settings";
-        case helper::Result::AccessDenied: return "access denied to display helper";
-        default: return "display helper error";
+        case helper::OutOfRange: return "This resolution or refresh rate is not supported";
+        case helper::DriverMissing: return "The Virtual Display Driver is not installed (see README)";
+        case helper::DeviceControlFailed: return "Windows refused to switch the virtual display on";
+        case helper::ConfigWriteFailed: return "The settings of the Virtual Display Driver cannot be written";
+        case helper::AccessDenied: return "The display helper denied access";
+        default: return "The display helper has a different version - reinstall it";
     }
+}
+
+// The adapter that belongs to the virtual display driver, e.g. "\\.\DISPLAY5".
+bool findDevice(std::wstring& name, bool& attached) {
+    for (DWORD i = 0;; ++i) {
+        DISPLAY_DEVICEW d{};
+        d.cb = sizeof(d);
+        if (!EnumDisplayDevicesW(nullptr, i, &d, 0)) return false;
+        const std::wstring text = std::wstring(d.DeviceString) + L"|" + d.DeviceID;
+        if (!containsInsensitive(text, L"MttVDD") && !containsInsensitive(text, L"Virtual Display Driver")) continue;
+        name = d.DeviceName;
+        attached = (d.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
+        return true;
+    }
+}
+
+void selectMode(const std::wstring& device, const DisplayConfig& c) {
+    DEVMODEW m{};
+    m.dmSize = sizeof(m);
+    if (EnumDisplaySettingsW(device.c_str(), ENUM_CURRENT_SETTINGS, &m) && m.dmPelsWidth == c.width &&
+        m.dmPelsHeight == c.height && m.dmDisplayFrequency == c.refreshHz)
+        return;
+    m = {};
+    m.dmSize = sizeof(m);
+    m.dmPelsWidth = c.width;
+    m.dmPelsHeight = c.height;
+    m.dmDisplayFrequency = c.refreshHz;
+    m.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    // If Windows refuses, the stream simply has the size the monitor really has.
+    ChangeDisplaySettingsExW(device.c_str(), &m, nullptr, 0, nullptr);
 }
 
 }  // namespace
 
-std::string scanMonitorDeviceName();
-
-VirtualDisplay::~VirtualDisplay() = default;
-
-std::wstring VirtualDisplay::settingsPath() {
-    HKEY key = nullptr;
-    wchar_t value[1024] = {};
-    DWORD type = 0;
-    DWORD size = sizeof(value);
-    LONG rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\MikeTheTech\\VirtualDisplayDriver", 0, KEY_READ | KEY_WOW64_64KEY, &key);
-    if (rc != ERROR_SUCCESS) {
-        rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\MikeTheTech\\VirtualDisplayDriver", 0, KEY_READ | KEY_WOW64_32KEY, &key);
-    }
-    if (rc == ERROR_SUCCESS) {
-        rc = RegQueryValueExW(key, L"VDDPATH", nullptr, &type, reinterpret_cast<LPBYTE>(value), &size);
-        RegCloseKey(key);
-        if (rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && value[0] != L'\0') {
-            std::wstring base = value;
-            while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) base.pop_back();
-            return base + L"\\vdd_settings.xml";
-        }
-    }
-    return L"C:\\VirtualDisplayDriver\\vdd_settings.xml";
-}
-
-bool VirtualDisplay::call(uint16_t command, const DisplayConfig* config, helper::Response& out, std::string& error) {
-    out = {};
-    const DWORD timeoutMs = 3000;
-    const wchar_t* pipe = helper::kPipeName;
-    bool connected = false;
+bool VirtualDisplay::call(uint16_t command, const DisplayConfig* config, std::string& error) {
     HANDLE h = INVALID_HANDLE_VALUE;
-
-    for (int attempt = 0; attempt < 5; ++attempt) {
-        h = CreateFileW(pipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (h != INVALID_HANDLE_VALUE) {
-            connected = true;
-            break;
-        }
-        DWORD err = GetLastError();
-        if (err == ERROR_PIPE_BUSY || err == ERROR_FILE_NOT_FOUND) {
-            if (!WaitNamedPipeW(pipe, timeoutMs)) {
-                Sleep(100);
-                continue;
-            }
-            continue;
-        }
+    for (int attempt = 0; attempt < 20; ++attempt) {  // the helper recreates its pipe after every request
+        h = CreateFileW(helper::kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                        SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+        if (h != INVALID_HANDLE_VALUE) break;
         Sleep(100);
     }
-
-    if (!connected) {
-        error = "display helper unavailable";
+    if (h == INVALID_HANDLE_VALUE) {
+        error = "The MacKeyBridge display helper is not running (see README)";
         return false;
     }
-
-    DWORD mode = PIPE_READMODE_BYTE;
-    SetNamedPipeHandleState(h, &mode, nullptr, nullptr);
-
-    std::vector<uint8_t> buf;
-    buf.reserve(16);
-    putU32LE(buf, helper::kMagic);
-    putU16LE(buf, helper::kVersion);
-    putU16LE(buf, command);
-    putU32LE(buf, config ? config->width : 0);
-    putU32LE(buf, config ? config->height : 0);
-    putU32LE(buf, config ? config->refreshMilliHz : 0);
-
-    bool ok = writeAll(h, buf.data(), (DWORD)buf.size());
-    uint8_t resp[8] = {};
-    if (ok) ok = readAll(h, resp, sizeof(resp), timeoutMs);
+    std::vector<uint8_t> msg;
+    put32(msg, helper::kMagic);
+    put16(msg, helper::kVersion);
+    put16(msg, command);
+    put32(msg, config ? config->width : 0);
+    put32(msg, config ? config->height : 0);
+    put32(msg, config ? config->refreshHz * 1000 : 0);
+    DWORD wrote = 0;
+    uint8_t reply[8] = {};
+    const bool ok = WriteFile(h, msg.data(), (DWORD)msg.size(), &wrote, nullptr) && wrote == msg.size() &&
+                    readReply(h, reply, sizeof reply, 20000);  // restarting the driver takes a while
     CloseHandle(h);
-
     if (!ok) {
-        error = "display helper communication failed";
+        error = "The display helper does not answer";
         return false;
     }
-
-    out.result = getU16LE(resp + 0);
-    out.installed = resp[2];
-    out.enabled = resp[3];
-    out.configured = resp[4];
-
-    std::string msg = resultMessage(static_cast<helper::Result>(out.result));
-    if (!msg.empty()) {
-        error = msg;
+    const uint16_t result = (uint16_t)(reply[0] | (reply[1] << 8));
+    if (result != helper::Ok) {
+        error = resultMessage(result);
         return false;
     }
     return true;
 }
 
-bool VirtualDisplay::configure(const DisplayConfig& config, std::string& error) {
-    error.clear();
-    g_lastConfig = config;
-    g_hasLastConfig = true;
-    helper::Response resp{};
-    if (!call(helper::Command::Configure, &config, resp, error)) return false;
-    monitorDevice_ = scanMonitorDeviceName();
-    return true;
-}
-
-bool VirtualDisplay::enable(std::string& error) {
-    error.clear();
-    helper::Response resp{};
-    bool installed = false;
-    bool enabled = false;
-    bool configured = false;
-    std::string statusError;
-    if (g_hasLastConfig && status(installed, enabled, configured, statusError) && !configured) {
-        if (!call(helper::Command::Configure, &g_lastConfig, resp, error)) return false;
+bool VirtualDisplay::start(const DisplayConfig& config, const std::function<bool()>& cancelled, std::wstring& device,
+                           std::string& error) {
+    if (!started_ || !(applied_ == config)) {
+        if (!call(helper::Configure, &config, error)) return false;
+        started_ = true;  // Configure restarts the driver, so from here on it has to be switched off again
+        if (!call(helper::Enable, nullptr, error)) return false;
+        applied_ = config;
     }
-    if (!call(helper::Command::Enable, nullptr, resp, error)) return false;
-    monitorDevice_ = scanMonitorDeviceName();
-    return true;
-}
-
-bool VirtualDisplay::disable(std::string& error) {
-    error.clear();
-    helper::Response resp{};
-    if (!call(helper::Command::Disable, nullptr, resp, error)) return false;
-    return true;
-}
-
-bool VirtualDisplay::status(bool& installed, bool& enabled, bool& configured, std::string& error) {
-    installed = false;
-    enabled = false;
-    configured = false;
-    error.clear();
-    helper::Response resp{};
-    if (!call(helper::Command::Status, nullptr, resp, error)) return false;
-    installed = resp.installed != 0;
-    enabled = resp.enabled != 0;
-    configured = resp.configured != 0;
-    if (enabled && monitorDevice_.empty()) monitorDevice_ = scanMonitorDeviceName();
-    return true;
-}
-
-std::string scanMonitorDeviceName() {
-    for (DWORD i = 0;; ++i) {
-        DISPLAY_DEVICEW adapter{};
-        adapter.cb = sizeof(adapter);
-        if (!EnumDisplayDevicesW(nullptr, i, &adapter, 0)) break;
-        if (adapter.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) continue;
-
-        auto matches = [&](const std::wstring& s) {
-            return containsInsensitive(s, L"Virtual Display Driver") ||
-                   containsInsensitive(s, L"Virtual Display") ||
-                   containsInsensitive(s, L"MttVDD") ||
-                   containsInsensitive(s, L"ParsecVDD");
-        };
-
-        bool adapterMatch = matches(adapter.DeviceString) || matches(adapter.DeviceID);
-        std::wstring chosen;
-        for (DWORD m = 0;; ++m) {
-            DISPLAY_DEVICEW mon{};
-            mon.cb = sizeof(mon);
-            if (!EnumDisplayDevicesW(adapter.DeviceName, m, &mon, 0)) break;
-            if (matches(mon.DeviceString) || matches(mon.DeviceID) || adapterMatch) {
-                chosen = adapter.DeviceName;
-                break;
-            }
+    const ULONGLONG begin = GetTickCount64();
+    bool extended = false;
+    while (!cancelled()) {
+        bool attached = false;
+        const bool found = findDevice(device, attached);
+        if (found && attached) {
+            selectMode(device, config);
+            return true;
         }
-        if (chosen.empty() && adapterMatch) chosen = adapter.DeviceName;
-        if (!chosen.empty()) return narrow(chosen);
+        const ULONGLONG waited = GetTickCount64() - begin;
+        if (found && waited > 2000 && !extended) {  // Windows knows the monitor but does not use it: extend the desktop
+            extended = true;
+            SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+        }
+        if (waited > 10000) {
+            error = "Windows did not show the virtual monitor";
+            return false;
+        }
+        Sleep(200);
     }
-    return {};
+    error = "cancelled";
+    return false;
+}
+
+void VirtualDisplay::stop() {
+    if (!started_) return;
+    started_ = false;
+    std::string ignored;
+    call(helper::Disable, nullptr, ignored);
 }
 
 }  // namespace display
-#else
-
-namespace display {
-
-VirtualDisplay::~VirtualDisplay() = default;
-std::wstring VirtualDisplay::settingsPath() { return {}; }
-bool VirtualDisplay::call(uint16_t, const DisplayConfig*, helper::Response&, std::string& error) { error = "unsupported platform"; return false; }
-bool VirtualDisplay::configure(const DisplayConfig&, std::string& error) { error = "unsupported platform"; return false; }
-bool VirtualDisplay::enable(std::string& error) { error = "unsupported platform"; return false; }
-bool VirtualDisplay::disable(std::string& error) { error = "unsupported platform"; return false; }
-bool VirtualDisplay::status(bool&, bool&, bool&, std::string& error) { error = "unsupported platform"; return false; }
-std::string VirtualDisplay::monitorDeviceName() const { return {}; }
-
-}  // namespace display
-#endif

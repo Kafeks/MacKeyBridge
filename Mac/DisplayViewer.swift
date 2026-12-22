@@ -1,314 +1,302 @@
 import Cocoa
 import AVFoundation
-import VideoToolbox
 import CoreMedia
-import Network
 
-final class DisplayViewer: NSObject {
-    struct Stats {
-        var fps: Double = 0
-        var bitrateMbps: Double = 0
-        var decodeMs: Double = 0
-        var frames: UInt64 = 0
-        var dropped: UInt64 = 0
-        var lastFrameAt: TimeInterval = 0
-        var status: String = "Off"
-    }
+struct DisplayViewerStats: Equatable {
+    var fps: Double = 0
+    var bitrateMbps: Double = 0
+    var frames: UInt64 = 0
+    var dropped: UInt64 = 0
+    var status = "Off"
+}
 
-    private let lock = NSLock()
-    private var listener: NWListener?
-    private var connection: NWConnection?
+// MARK: - Receiving (UDP -> H.264 samples)
+
+/// Receives the video datagrams and turns them into samples the system can decode. No window, no decoding.
+/// Everything runs on one serial queue; the callbacks are called on it too.
+final class VideoReceiver {
+    var onSample: ((CMSampleBuffer) -> Void)?
+    /// The picture cannot continue without a keyframe (start, or a lost frame). At most every 0.3 s.
+    var onNeedKeyframe: (() -> Void)?
+    var onStats: ((DisplayViewerStats) -> Void)?
+
+    private let queue = DispatchQueue(label: "mackeybridge.video", qos: .userInteractive)
+    private var source: DispatchSourceRead?
+    private var token = Data()
     private var reassembler = FrameReassembler()
-    private var formatDesc: CMVideoFormatDescription?
-    private var sps: Data?
-    private var pps: Data?
-    private var window: NSWindow?
-    private var displayLayer = AVSampleBufferDisplayLayer()
-    private var overlayLabel = NSTextField(labelWithString: "")
-    private var expectedToken: Data = Data()
-    private var localPort: UInt16 = 0
-    private var _stats = Stats()
-    private var fpsWindowStart = ProcessInfo.processInfo.systemUptime
-    private var fpsFrames = 0
-    private var bytesWindow = 0
-    var onStats: ((Stats) -> Void)?
+    private var gate = FrameGate()
+    private var sps = Data(), pps = Data()
+    private var format: CMVideoFormatDescription?
+    private var stats = DisplayViewerStats()
+    private var windowStart = 0.0
+    private var windowFrames = 0, windowBytes = 0
+    private var lastKeyframeRequest = -1.0
+    private var buffer = [UInt8](repeating: 0, count: 65536)
 
-    var stats: Stats { lock.lock(); defer { lock.unlock() }; return _stats }
-
-    func start(token: Data, fullscreen: Bool, title: String) throws -> UInt16 {
+    /// Returns the UDP port. Only datagrams that start with `token` are accepted.
+    func start(token: Data) throws -> UInt16 {
         stop()
-        expectedToken = token
-        let params = NWParameters.udp
-        params.allowLocalEndpointReuse = true
-        let l = try NWListener(using: params, on: .any)
-        listener = l
-        l.newConnectionHandler = { [weak self] conn in self?.accept(conn) }
-        l.stateUpdateHandler = { [weak self] st in
-            if case .failed(let err) = st { self?.setStatus("UDP error: \(err)") }
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { throw posixError() }
+        var size: Int32 = 2 * 1024 * 1024  // a keyframe arrives as one burst
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) == 0 && getsockname(fd, $0, &len) == 0 }
         }
-        l.start(queue: .global(qos: .userInteractive))
-        // wait briefly for port
-        let deadline = Date().addingTimeInterval(0.5)
-        while l.port == nil && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
-        guard let port = l.port?.rawValue else { throw NSError(domain: "MacKeyBridge", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to bind UDP port"]) }
-        localPort = port
-        DispatchQueue.main.async { [self] in
-            self.showWindow(fullscreen: fullscreen, title: title)
-            self.setStatus("Waiting for video…")
+        guard bound else {
+            let e = posixError()
+            close(fd)
+            throw e
         }
-        return port
+        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        src.setEventHandler { [weak self] in self?.readAll(fd) }
+        src.setCancelHandler { close(fd) }
+        queue.sync {
+            self.token = token
+            reassembler = FrameReassembler()
+            gate = FrameGate()
+            sps = Data(); pps = Data(); format = nil
+            stats = DisplayViewerStats(status: "Waiting for video…")
+            windowStart = ProcessInfo.processInfo.systemUptime
+            windowFrames = 0; windowBytes = 0
+            source = src
+        }
+        src.resume()
+        return UInt16(bigEndian: addr.sin_port)
     }
 
+    /// After this returns no callback is called any more. Never call it from a callback.
     func stop() {
-        lock.lock()
-        listener?.cancel(); listener = nil
-        connection?.cancel(); connection = nil
-        reassembler.reset(); formatDesc = nil; sps = nil; pps = nil
-        _stats = Stats(); _stats.status = "Off"
-        let snap = _stats
-        lock.unlock()
-        DispatchQueue.main.async {
-            self.displayLayer.flushAndRemoveImage()
-            self.window?.orderOut(nil)
-            self.window = nil
-            self.onStats?(snap)
+        queue.sync {
+            source?.cancel()
+            source = nil
         }
     }
 
-    func setStatus(_ s: String) {
-        lock.lock(); _stats.status = s; let snap = _stats; lock.unlock()
-        DispatchQueue.main.async {
-            self.overlayLabel.stringValue = s
-            self.overlayLabel.isHidden = s == "Streaming" || s.isEmpty
-            self.onStats?(snap)
+    private func posixError() -> NSError { NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+
+    private func readAll(_ fd: Int32) {
+        guard source != nil else { return }
+        while true {
+            let n = recv(fd, &buffer, buffer.count, 0)
+            if n <= 0 { return }
+            handle(Data(buffer[0..<n]))
         }
     }
 
-    func updateOverlay(_ text: String) {
-        DispatchQueue.main.async {
-            self.overlayLabel.stringValue = text
-            self.overlayLabel.isHidden = false
-        }
-    }
-
-    private func accept(_ conn: NWConnection) {
-        lock.lock()
-        connection?.cancel()
-        connection = conn
-        lock.unlock()
-        conn.stateUpdateHandler = { [weak self] st in
-            if case .ready = st { self?.setStatus("Receiving video…") }
-        }
-        conn.start(queue: .global(qos: .userInteractive))
-        receive(from: conn)
-    }
-
-    private func receive(from conn: NWConnection) {
-        conn.receiveMessage { [weak self] data, _, _, error in
-            guard let self = self else { return }
-            if let data = data, !data.isEmpty { self.handle(datagram: data) }
-            if error == nil { self.receive(from: conn) }
-        }
-    }
-
-    private func handle(datagram: Data) {
-        // first byte is token length when token is used, else raw packet
-        let packetData: Data
-        lock.lock(); let token = expectedToken; lock.unlock()
-        if !token.isEmpty {
-            guard datagram.count > 1 else { return }
-            let tlen = Int(datagram[0])
-            guard datagram.count >= 1 + tlen + DisplayVideoPacket.headerSize else { return }
-            let got = Data(datagram[1..<(1+tlen)])
-            guard got == token else { return }
-            packetData = Data(datagram[(1+tlen)...])
-        } else {
-            packetData = datagram
-        }
-        guard let packet = DisplayVideoPacket.decode(packetData) else { return }
-        lock.lock(); bytesWindow += packetData.count; lock.unlock()
-        guard let (accessUnit, isKey, ts) = reassembler.ingest(packet) else { return }
-        decode(accessUnit: accessUnit, isKeyframe: isKey, timestampUs: ts)
-    }
-
-    private func decode(accessUnit: Data, isKeyframe: Bool, timestampUs: UInt64) {
-        let t0 = ProcessInfo.processInfo.systemUptime
-        let nalus = annexBToNalUnits(accessUnit)
-        guard !nalus.isEmpty else { return }
-        var hasSlice = false
-        for nalu in nalus {
-            guard let type = naluType(nalu) else { continue }
-            if type == 7 { lock.lock(); sps = nalu; lock.unlock() }
-            else if type == 8 { lock.lock(); pps = nalu; lock.unlock() }
-            else if type == 5 || type == 1 { hasSlice = true }
-        }
-        lock.lock()
-        if formatDesc == nil, let sps = sps, let pps = pps {
-            formatDesc = makeFormatDescription(sps: sps, pps: pps)
-        }
-        let fd = formatDesc
-        lock.unlock()
-        guard hasSlice, let fd = fd else {
-            if isKeyframe { setStatus("Waiting for decoder config…") }
-            return
-        }
-        guard let sample = makeSampleBuffer(from: nalus.filter { [5,1].contains(naluType($0) ?? 0) }, format: fd, timestampUs: timestampUs) else {
-            bumpDropped(); return
-        }
-        DispatchQueue.main.async {
-            if self.displayLayer.status == .failed {
-                self.displayLayer.flush()
-                self.setStatus("Decoder reset…")
-            }
-            if self.displayLayer.isReadyForMoreMediaData {
-                self.displayLayer.enqueue(sample)
-                self.noteFrame(decodeMs: (ProcessInfo.processInfo.systemUptime - t0) * 1000)
-            } else {
-                self.bumpDropped()
-            }
-        }
-    }
-
-    private func noteFrame(decodeMs: Double) {
+    private func handle(_ datagram: Data) {
+        guard datagram.count > token.count, datagram.prefix(token.count) == token,
+              let packet = DisplayVideoPacket.decode(Data(datagram.dropFirst(token.count))) else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        lock.lock()
-        _stats.frames += 1
-        _stats.decodeMs = decodeMs
-        _stats.lastFrameAt = now
-        _stats.status = "Streaming"
-        fpsFrames += 1
-        let dt = now - fpsWindowStart
-        if dt >= 1.0 {
-            _stats.fps = Double(fpsFrames) / dt
-            _stats.bitrateMbps = Double(bytesWindow) * 8.0 / dt / 1_000_000.0
-            fpsFrames = 0
-            bytesWindow = 0
-            fpsWindowStart = now
-        }
-        let snap = _stats
-        lock.unlock()
-        DispatchQueue.main.async {
-            self.overlayLabel.isHidden = true
-            self.onStats?(snap)
-        }
-    }
-
-    private func bumpDropped() {
-        lock.lock(); _stats.dropped += 1; let snap = _stats; lock.unlock()
-        DispatchQueue.main.async { self.onStats?(snap) }
-    }
-
-    private func showWindow(fullscreen: Bool, title: String) {
-        let screen = NSScreen.main ?? NSScreen.screens.first!
-        let frame = fullscreen ? screen.frame : screen.frame.insetBy(dx: screen.frame.width * 0.1, dy: screen.frame.height * 0.1)
-        let w = NSWindow(contentRect: frame, styleMask: fullscreen ? [.borderless] : [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false, screen: screen)
-        w.title = title
-        w.backgroundColor = .black
-        w.isReleasedWhenClosed = false
-        w.level = fullscreen ? .screenSaver : .normal
-        w.collectionBehavior = [.fullScreenAuxiliary, .canJoinAllSpaces]
-        let root = NSView(frame: NSRect(origin: .zero, size: frame.size))
-        root.wantsLayer = true
-        root.layer?.backgroundColor = NSColor.black.cgColor
-        displayLayer.videoGravity = .resizeAspect
-        displayLayer.backgroundColor = NSColor.black.cgColor
-        displayLayer.frame = root.bounds
-        displayLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        root.layer?.addSublayer(displayLayer)
-        overlayLabel.stringValue = "Waiting for video…"
-        overlayLabel.textColor = .white
-        overlayLabel.font = NSFont.monospacedSystemFont(ofSize: 14, weight: .medium)
-        overlayLabel.backgroundColor = NSColor.black.withAlphaComponent(0.45)
-        overlayLabel.drawsBackground = true
-        overlayLabel.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(overlayLabel)
-        NSLayoutConstraint.activate([
-            overlayLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
-            overlayLabel.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
-        ])
-        w.contentView = root
-        window = w
-        if fullscreen {
-            w.setFrame(screen.frame, display: true)
-            w.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-        } else {
-            w.center()
-            w.makeKeyAndOrderFront(nil)
-        }
-        displayLayer.requestMediaDataWhenReady(on: .main) {}
-    }
-
-    // MARK: - H.264 helpers
-
-    private func naluType(_ nalu: Data) -> UInt8? { nalu.first.map { $0 & 0x1F } }
-
-    private func annexBToNalUnits(_ data: Data) -> [Data] {
-        let bytes = [UInt8](data)
-        var zeros = 0
-        var starts: [Int] = []
-        for i in 0..<bytes.count {
-            if bytes[i] == 0 { zeros += 1; continue }
-            if bytes[i] == 1 && zeros >= 2 {
-                let sc = zeros >= 3 ? 4 : 3
-                starts.append(i + 1 - sc)
+        windowBytes += datagram.count
+        if let frame = reassembler.ingest(packet, now: now) {
+            switch gate.check(id: frame.id, keyframe: frame.isKeyframe) {
+            case .decode:
+                if let s = makeSample(frame) {
+                    stats.frames += 1
+                    stats.status = "Streaming"
+                    windowFrames += 1
+                    onSample?(s)
+                } else {
+                    stats.dropped += 1
+                }
+            case .needKeyframe:
+                stats.dropped += 1
+                requestKeyframe(now: now)
+            case .stale:
+                stats.dropped += 1
             }
-            zeros = 0
         }
-        var out: [Data] = []
-        for (idx, start) in starts.enumerated() {
-            let sc = (start + 3 < bytes.count && bytes[start] == 0 && bytes[start+1] == 0 && bytes[start+2] == 0 && bytes[start+3] == 1) ? 4 : 3
-            let payloadStart = start + sc
-            let end = idx + 1 < starts.count ? starts[idx + 1] : bytes.count
-            if payloadStart < end { out.append(Data(bytes[payloadStart..<end])) }
+        let dt = now - windowStart
+        if dt >= 1 {
+            stats.fps = Double(windowFrames) / dt
+            stats.bitrateMbps = Double(windowBytes) * 8 / dt / 1_000_000
+            windowStart = now
+            windowFrames = 0; windowBytes = 0
+            onStats?(stats)
         }
-        return out
     }
 
-    private func makeFormatDescription(sps: Data, pps: Data) -> CMVideoFormatDescription? {
-        return sps.withUnsafeBytes { spsRaw in
-            pps.withUnsafeBytes { ppsRaw in
-                let pointers = [spsRaw.bindMemory(to: UInt8.self).baseAddress!, ppsRaw.bindMemory(to: UInt8.self).baseAddress!]
-                let sizes = [sps.count, pps.count]
+    /// The decoder lost its state: skip everything up to the next keyframe.
+    func restartAtKeyframe() {
+        queue.async { [self] in
+            gate = FrameGate()
+            requestKeyframe(now: ProcessInfo.processInfo.systemUptime)
+        }
+    }
+
+    private func requestKeyframe(now: TimeInterval) {
+        guard now - lastKeyframeRequest >= 0.3 else { return }
+        lastKeyframeRequest = now
+        onNeedKeyframe?()
+    }
+
+    // MARK: H.264
+
+    private func makeSample(_ frame: FrameReassembler.Frame) -> CMSampleBuffer? {
+        var avcc = Data(capacity: frame.data.count + 16)
+        for nalu in annexBToNalUnits(frame.data) {
+            switch nalu[nalu.startIndex] & 0x1F {
+            case 7: if nalu != sps { sps = nalu; format = nil }
+            case 8: if nalu != pps { pps = nalu; format = nil }
+            case 1...5:
+                withUnsafeBytes(of: UInt32(nalu.count).bigEndian) { avcc.append(contentsOf: $0) }
+                avcc.append(nalu)
+            default: break
+            }
+        }
+        if format == nil { format = makeFormatDescription() }
+        guard let format = format, !avcc.isEmpty else { return nil }
+        return makeSampleBuffer(avcc, format: format, timestampUs: frame.timestampUs)
+    }
+
+    private func makeFormatDescription() -> CMVideoFormatDescription? {
+        guard !sps.isEmpty, !pps.isEmpty else { return nil }
+        return [UInt8](sps).withUnsafeBufferPointer { s in
+            [UInt8](pps).withUnsafeBufferPointer { p in
                 var fd: CMVideoFormatDescription?
-                let st = CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: kCFAllocatorDefault, parameterSetCount: 2,
-                                                                              parameterSetPointers: pointers, parameterSetSizes: sizes,
-                                                                              nalUnitHeaderLength: 4, formatDescriptionOut: &fd)
+                let st = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    allocator: kCFAllocatorDefault, parameterSetCount: 2,
+                    parameterSetPointers: [s.baseAddress!, p.baseAddress!], parameterSetSizes: [s.count, p.count],
+                    nalUnitHeaderLength: 4, formatDescriptionOut: &fd)
                 return st == noErr ? fd : nil
             }
         }
     }
 
-    private func makeSampleBuffer(from nalus: [Data], format: CMVideoFormatDescription, timestampUs: UInt64) -> CMSampleBuffer? {
-        guard !nalus.isEmpty else { return nil }
-        var avcc = Data()
-        for n in nalus {
-            var len = UInt32(n.count).bigEndian
-            withUnsafeBytes(of: &len) { avcc.append(contentsOf: $0) }
-            avcc.append(n)
-        }
+    private func makeSampleBuffer(_ avcc: Data, format: CMVideoFormatDescription, timestampUs: UInt64) -> CMSampleBuffer? {
         var block: CMBlockBuffer?
-        var st = CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: avcc.count,
-                                                    blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
-                                                    dataLength: avcc.count, flags: 0, blockBufferOut: &block)
-        guard st == kCMBlockBufferNoErr, let block = block else { return nil }
-        st = avcc.withUnsafeBytes { raw in
-            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: avcc.count)
+        guard CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: avcc.count,
+                                                 blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+                                                 dataLength: avcc.count, flags: kCMBlockBufferAssureMemoryNowFlag,
+                                                 blockBufferOut: &block) == kCMBlockBufferNoErr, let block = block else { return nil }
+        let copied = avcc.withUnsafeBytes {
+            CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: avcc.count)
         }
-        guard st == kCMBlockBufferNoErr else { return nil }
+        guard copied == kCMBlockBufferNoErr else { return nil }
         var sample: CMSampleBuffer?
-        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMTime(value: CMTimeValue(timestampUs), timescale: 1_000_000), decodeTimeStamp: .invalid)
+        var timing = CMSampleTimingInfo(duration: .invalid,
+                                        presentationTimeStamp: CMTime(value: CMTimeValue(timestampUs), timescale: 1_000_000),
+                                        decodeTimeStamp: .invalid)
         var size = avcc.count
-        st = CMSampleBufferCreateReady(allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format,
-                                       sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
-                                       sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample)
-        guard st == noErr, let sample = sample else { return nil }
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) as? [CFMutableDictionary],
-           !attachments.isEmpty {
-            CFDictionarySetValue(attachments[0],
-                                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+        guard CMSampleBufferCreateReady(allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format,
+                                        sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+                                        sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample) == noErr,
+              let sample = sample else { return nil }
+        // Show every frame as soon as it is decoded: the PC clock means nothing here.
+        if let list = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) as? [CFMutableDictionary],
+           let first = list.first {
+            CFDictionarySetValue(first, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
                                  Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
         }
         return sample
+    }
+}
+
+// MARK: - Window
+
+private final class ViewerWindow: NSWindow {
+    override func cancelOperation(_ sender: Any?) { performClose(sender) }  // Esc
+}
+
+/// The window that shows the Windows monitor. Main thread only.
+final class DisplayViewer: NSObject, NSWindowDelegate {
+    private let receiver = VideoReceiver()
+    private var window: NSWindow?
+    private let layer = AVSampleBufferDisplayLayer()
+    private let label = NSTextField(labelWithString: "")
+    private var session = 0  // samples of an earlier stream that are still queued for the main thread are ignored
+
+    var onStats: ((DisplayViewerStats) -> Void)?
+    var onNeedKeyframe: (() -> Void)?
+    /// The user closed the window (not called by `stop`).
+    var onClosed: (() -> Void)?
+
+    /// Opens the window (or keeps the open one) and returns the UDP port to send the video to.
+    func start(token: Data, fullscreen: Bool, title: String) throws -> UInt16 {
+        session += 1
+        let current = session
+        receiver.stop()
+        receiver.onSample = { [weak self] s in DispatchQueue.main.async { self?.show(s, current) } }
+        receiver.onNeedKeyframe = { [weak self] in DispatchQueue.main.async { self?.onNeedKeyframe?() } }
+        receiver.onStats = { [weak self] st in
+            DispatchQueue.main.async { if let self = self, self.session == current { self.onStats?(st) } }
+        }
+        let port = try receiver.start(token: token)
+        layer.flush()
+        if window == nil { openWindow(fullscreen: fullscreen, title: title) }
+        setStatus("Waiting for video…")
+        return port
+    }
+
+    func stop() {
+        session += 1
+        receiver.stop()
+        layer.flushAndRemoveImage()
+        if let w = window {
+            window = nil
+            w.delegate = nil
+            w.close()
+        }
+        onStats?(DisplayViewerStats())
+    }
+
+    private func setStatus(_ s: String) {
+        label.stringValue = s
+        label.isHidden = false
+        onStats?(DisplayViewerStats(status: s))
+    }
+
+    private func show(_ sample: CMSampleBuffer, _ from: Int) {
+        guard from == session else { return }
+        if layer.status == .failed {
+            layer.flush()
+            receiver.restartAtKeyframe()
+            return
+        }
+        layer.enqueue(sample)
+        if !label.isHidden { label.isHidden = true }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window = nil
+        stop()
+        onClosed?()
+    }
+
+    // An ordinary window in the macOS full-screen mode: it gets its own Space, so it can always be left with a
+    // three-finger swipe, Esc or the menu bar, and never covers the rest of the Mac.
+    private func openWindow(fullscreen: Bool, title: String) {
+        let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 720)
+        let w = ViewerWindow(contentRect: visible.insetBy(dx: visible.width * 0.1, dy: visible.height * 0.1),
+                             styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+        w.title = title
+        w.backgroundColor = .black
+        w.isReleasedWhenClosed = false
+        w.collectionBehavior = [.fullScreenPrimary]
+        w.delegate = self
+
+        let root = NSView()
+        root.wantsLayer = true
+        layer.videoGravity = .resizeAspect
+        layer.backgroundColor = NSColor.black.cgColor
+        layer.frame = root.bounds
+        layer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        root.layer?.addSublayer(layer)
+        label.textColor = .white
+        label.font = .systemFont(ofSize: 15, weight: .medium)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(label)
+        NSLayoutConstraint.activate([label.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+                                     label.centerYAnchor.constraint(equalTo: root.centerYAnchor)])
+        w.contentView = root
+        window = w
+        w.makeKeyAndOrderFront(nil)
+        if fullscreen { w.toggleFullScreen(nil) }
     }
 }

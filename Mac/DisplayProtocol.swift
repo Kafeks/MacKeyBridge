@@ -13,13 +13,6 @@ enum DisplayQuality: Int, CaseIterable, Identifiable {
         case .high: return "High"
         }
     }
-    var bitrateKbps: Int {
-        switch self {
-        case .low: return 4000
-        case .balanced: return 8000
-        case .high: return 16000
-        }
-    }
 }
 
 struct DisplayVideoPacket {
@@ -85,46 +78,85 @@ struct DisplayVideoPacket {
     }
 }
 
+/// Collects the fragments of each frame; frames that stay incomplete are forgotten after a quarter of a second.
 final class FrameReassembler {
+    struct Frame {
+        let id: UInt32
+        let data: Data
+        let isKeyframe: Bool
+        let timestampUs: UInt64
+    }
     private struct Pending {
         var fragments: [Data?]
-        var received: Int = 0
-        var created: TimeInterval
-        var flags: UInt8
-        var timestampUs: UInt64
+        var received = 0
+        let created: TimeInterval
     }
     private var frames: [UInt32: Pending] = [:]
-    private var lastCompleteFrameId: UInt32 = 0
     private let maxAge: TimeInterval = 0.25
 
-    func ingest(_ packet: DisplayVideoPacket, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> (Data, Bool, UInt64)? {
-        prune(now: now)
-        if packet.frameId != 0 && lastCompleteFrameId != 0 && packet.frameId &+ 2 < lastCompleteFrameId { return nil }
-        var p = frames[packet.frameId] ?? Pending(fragments: Array(repeating: nil, count: Int(packet.fragmentCount)),
-                                                  created: now, flags: packet.flags, timestampUs: packet.timestampUs)
-        guard Int(packet.fragmentIndex) < p.fragments.count else { return nil }
-        if p.fragments[Int(packet.fragmentIndex)] == nil {
-            p.fragments[Int(packet.fragmentIndex)] = packet.payload
-            p.received += 1
-            p.flags |= packet.flags
-        }
-        frames[packet.frameId] = p
-        guard p.received == p.fragments.count else { return nil }
-        frames.removeValue(forKey: packet.frameId)
-        lastCompleteFrameId = packet.frameId
-        var out = Data()
-        out.reserveCapacity(p.fragments.compactMap { $0?.count }.reduce(0, +))
-        for f in p.fragments { out.append(f ?? Data()) }
-        return (out, p.flags & 0x01 != 0, p.timestampUs)
-    }
-
-    func reset() { frames.removeAll(); lastCompleteFrameId = 0 }
-
-    private func prune(now: TimeInterval) {
+    func ingest(_ packet: DisplayVideoPacket, now: TimeInterval) -> Frame? {
         frames = frames.filter { now - $0.value.created < maxAge }
-        if frames.count > 64 {
-            let keep = frames.keys.sorted().suffix(32)
-            frames = frames.filter { keep.contains($0.key) }
+        var p = frames[packet.frameId] ?? Pending(fragments: Array(repeating: nil, count: Int(packet.fragmentCount)), created: now)
+        let i = Int(packet.fragmentIndex)
+        guard p.fragments.count == Int(packet.fragmentCount), p.fragments[i] == nil else { return nil }
+        frames[packet.frameId] = nil  // keeps the array uniquely referenced: no copy for every fragment
+        p.fragments[i] = packet.payload
+        p.received += 1
+        guard p.received == p.fragments.count else {
+            frames[packet.frameId] = p
+            return nil
         }
+        var data = Data(capacity: p.fragments.reduce(0) { $0 + ($1?.count ?? 0) })
+        for f in p.fragments { if let f = f { data.append(f) } }
+        return Frame(id: packet.frameId, data: data, isKeyframe: packet.isKeyframe, timestampUs: packet.timestampUs)
+    }
+}
+
+/// H.264 frames build on each other: after a gap nothing can be decoded until the next keyframe.
+struct FrameGate {
+    enum Verdict: Equatable { case decode, needKeyframe, stale }
+    private var last: UInt32?
+    private var broken = true
+
+    mutating func check(id: UInt32, keyframe: Bool) -> Verdict {
+        if let l = last, Int32(bitPattern: id &- l) <= 0 { return .stale }  // older than what is already on the screen
+        if !keyframe {
+            guard !broken, let l = last, id == l &+ 1 else {
+                broken = true
+                return .needKeyframe
+            }
+        }
+        broken = false
+        last = id
+        return .decode
+    }
+}
+
+/// Splits an Annex B stream at its 3- or 4-byte start codes.
+func annexBToNalUnits(_ data: Data) -> [Data] {
+    return data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> [Data] in
+        let b = raw.bindMemory(to: UInt8.self)
+        var out: [Data] = []
+        var start = -1
+        func finish(_ end: Int) {
+            guard start >= 0 else { return }
+            var e = end
+            while e > start && b[e - 1] == 0 { e -= 1 }  // first zero of a 4-byte start code, or padding
+            if e > start { out.append(Data(b[start..<e])) }
+        }
+        var i = 0
+        while i + 3 <= b.count {
+            if b[i + 2] > 1 {
+                i += 3
+            } else if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 {
+                finish(i)
+                start = i + 3
+                i += 3
+            } else {
+                i += 1
+            }
+        }
+        finish(b.count)
+        return out
     }
 }

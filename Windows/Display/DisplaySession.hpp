@@ -1,5 +1,8 @@
 #pragma once
 
+#include "Protocol.hpp"
+
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -14,6 +17,7 @@ struct RenderConfig {
     uint32_t quality = 1;
     std::string peerIp;
     uint16_t peerPort = 0;
+    std::array<uint8_t, kTokenLen> token{};
 };
 
 enum class StreamState : uint8_t {
@@ -28,7 +32,7 @@ struct StreamStatus {
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t fps = 0;
-    std::string message;
+    std::string message;  // for Error
 };
 
 struct StreamStats {
@@ -39,22 +43,21 @@ struct StreamStats {
     uint16_t rttMs = 0;
 };
 
+// Virtual monitor -> capture -> encoder -> UDP. Everything slow runs on one worker thread: start(), stop() and
+// requestKeyframe() only leave a request and return at once, so they can be called from the network thread.
 class DisplaySession {
 public:
-    DisplaySession();
-    ~DisplaySession();
+    // Both callbacks are called on the worker thread.
+    DisplaySession(std::function<void(const StreamStatus&)> onStatus, std::function<void(const StreamStats&)> onStats);
+    ~DisplaySession();  // waits for the worker and switches the monitor off
 
     DisplaySession(const DisplaySession&) = delete;
     DisplaySession& operator=(const DisplaySession&) = delete;
 
-    void start(const RenderConfig& config, std::string& error);
+    void start(const RenderConfig& config);  // replaces a running stream
     void stop();
     void requestKeyframe();
     StreamStatus status() const;
-    StreamStats stats() const;
-
-    std::function<void(const StreamStatus&)> onStatus;
-    std::function<void(const StreamStats&)> onStats;
 
 private:
     class Impl;

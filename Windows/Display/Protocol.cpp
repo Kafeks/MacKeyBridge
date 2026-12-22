@@ -1,5 +1,6 @@
 #include "Protocol.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 namespace display {
@@ -46,6 +47,29 @@ bool VideoPacket::decode(const uint8_t* data, size_t size, VideoPacket& out) {
     for (int i = 0; i < 8; ++i) out.timestampUs |= (uint64_t)data[14 + i] << (8 * i);
     out.payload.assign(data + kPacketHeader, data + kPacketHeader + len);
     return out.fragmentCount > 0 && out.fragmentIndex < out.fragmentCount;
+}
+
+std::vector<std::vector<uint8_t>> packetize(const uint8_t token[kTokenLen], uint32_t frameId, bool keyframe,
+                                            uint64_t timestampUs, const std::vector<uint8_t>& frame) {
+    std::vector<std::vector<uint8_t>> out;
+    const size_t count = (frame.size() + kFragmentPayload - 1) / kFragmentPayload;
+    if (count == 0 || count > 0xFFFF) return out;
+    out.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        VideoPacket p;
+        p.frameId = frameId;
+        p.fragmentIndex = (uint16_t)i;
+        p.fragmentCount = (uint16_t)count;
+        p.flags = keyframe ? kFlagKeyframe : 0;
+        p.timestampUs = timestampUs;
+        const size_t off = i * kFragmentPayload;
+        const size_t n = std::min(kFragmentPayload, frame.size() - off);
+        p.payload.assign(frame.begin() + (ptrdiff_t)off, frame.begin() + (ptrdiff_t)(off + n));
+        std::vector<uint8_t> datagram = p.encode();
+        datagram.insert(datagram.begin(), token, token + kTokenLen);
+        out.push_back(std::move(datagram));
+    }
+    return out;
 }
 
 }  // namespace display

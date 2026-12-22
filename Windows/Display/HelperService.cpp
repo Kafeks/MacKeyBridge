@@ -154,10 +154,8 @@ struct DeviceEntry {
 };
 
 bool isTargetDeviceString(const std::wstring& s) {
-    return containsInsensitive(s, L"MttVDD") ||
-           containsInsensitive(s, L"Virtual Display Driver") ||
-           containsInsensitive(s, L"ParsecVDD") ||
-           containsInsensitive(s, L"Virtual Display");
+    // Only this driver: other products (Parsec, VR headsets) have virtual displays too, and those are not ours to switch.
+    return containsInsensitive(s, L"MttVDD") || containsInsensitive(s, L"Virtual Display Driver");
 }
 
 std::wstring regStringProperty(HDEVINFO devs, SP_DEVINFO_DATA& data, DWORD prop) {
@@ -169,7 +167,7 @@ std::wstring regStringProperty(HDEVINFO devs, SP_DEVINFO_DATA& data, DWORD prop)
     if (!SetupDiGetDeviceRegistryPropertyW(devs, &data, prop, &type, reinterpret_cast<PBYTE>(buf.data()), size, nullptr)) {
         return {};
     }
-    if (type != REG_SZ && type != REG_EXPAND_SZ) return {};
+    if (type != REG_SZ && type != REG_EXPAND_SZ && type != REG_MULTI_SZ) return {};  // hardware IDs are a MULTI_SZ
     size_t n = wcsnlen(buf.c_str(), buf.size());
     buf.resize(n);
     return buf;
@@ -350,10 +348,14 @@ bool writeSettingsXml(const Request& req, std::string& error) {
     if (installBase.empty()) installBase = L"C:\\VirtualDisplayDriver";
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(installBase), ec);
-    std::filesystem::copy_file(std::filesystem::path(kSettingsFile), std::filesystem::path(installBase) / L"vdd_settings.xml",
+    const auto target = std::filesystem::path(installBase) / L"vdd_settings.xml";
+    std::filesystem::copy_file(target, std::filesystem::path(installBase) / L"vdd_settings.before-mackeybridge.xml", ec);
+    ec.clear();  // no original, or already saved earlier
+    std::filesystem::copy_file(std::filesystem::path(kSettingsFile), target,
                                std::filesystem::copy_options::overwrite_existing, ec);
     if (ec) {
         error = ec.message();
+        return false;
     }
     return true;
 }
@@ -471,7 +473,7 @@ void runPipeLoop() {
         HANDLE pipe = CreateNamedPipeW(
             kPipeName,
             PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             4096,
             4096,
@@ -512,6 +514,10 @@ void WINAPI serviceCtrlHandler(DWORD control) {
         case SERVICE_CONTROL_SHUTDOWN:
             reportStatus(SERVICE_STOP_PENDING, NO_ERROR, 3000);
             if (gStopEvent) SetEvent(gStopEvent);
+            {   // wake the loop out of ConnectNamedPipe
+                HANDLE h = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+                if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            }
             break;
         default:
             reportStatus(gStatus.dwCurrentState);
@@ -535,11 +541,30 @@ void WINAPI serviceMain(DWORD, LPWSTR*) {
     reportStatus(SERVICE_STOPPED);
 }
 
+int uninstallService();
+
 int installService() {
     wchar_t path[MAX_PATH * 2] = {};
     if (!GetModuleFileNameW(nullptr, path, (DWORD)(sizeof(path) / sizeof(path[0])))) return 1;
+    // The service runs as LocalSystem, so its file must not be replaceable without admin rights: use Program Files.
+    wchar_t programFiles[MAX_PATH] = {};
+    if (!GetEnvironmentVariableW(L"ProgramFiles", programFiles, MAX_PATH)) return 1;
+    const std::filesystem::path dir = std::filesystem::path(programFiles) / L"MacKeyBridge";
+    const std::filesystem::path exe = dir / L"MacKeyBridgeDisplayHelper.exe";
+    uninstallService();  // an old copy that is running cannot be overwritten
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    for (int i = 0; i < 20; ++i) {
+        std::filesystem::copy_file(path, exe, std::filesystem::copy_options::overwrite_existing, ec);
+        if (!ec) break;
+        Sleep(250);
+    }
+    if (ec) {
+        std::fwprintf(stderr, L"Cannot write %ls - run this from a command prompt as administrator.\n", exe.c_str());
+        return 1;
+    }
     std::wstring cmd = L"\"";
-    cmd += path;
+    cmd += exe.wstring();
     cmd += L"\" --run";
 
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE);
@@ -561,14 +586,18 @@ int installService() {
     if (!svc) {
         DWORD err = GetLastError();
         CloseServiceHandle(scm);
-        return err == ERROR_SERVICE_EXISTS ? 0 : (int)err;
+        std::fwprintf(stderr, L"Cannot create the service (error %lu).\n", err);
+        return (int)err;
     }
     SERVICE_DESCRIPTIONW desc{};
     desc.lpDescription = const_cast<LPWSTR>(kServiceDesc);
     ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
+    int rc = 0;
+    if (!StartServiceW(svc, 0, nullptr)) rc = (int)GetLastError();
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
-    return 0;
+    std::fwprintf(stderr, rc ? L"Installed, but the service did not start.\n" : L"Installed and running.\n");
+    return rc;
 }
 
 int uninstallService() {
