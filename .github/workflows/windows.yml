@@ -1,0 +1,36 @@
+name: Windows build
+
+on:
+  push:
+    paths: ["Windows/**", ".github/workflows/windows.yml"]
+  pull_request:
+    paths: ["Windows/**", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      # The same commands as in the README.
+      - name: Build
+        shell: cmd
+        working-directory: Windows
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          set FAILED=0
+          cl /nologo /std:c++20 /O2 /EHsc /utf-8 MacKeyBridge.cpp Display\Capture.cpp Display\DisplaySession.cpp Display\Encoder.cpp Display\H264.cpp Display\Protocol.cpp Display\VirtualDisplay.cpp || set FAILED=1
+          cl /nologo /std:c++20 /O2 /EHsc /utf-8 Display\HelperService.cpp /Fe:MacKeyBridgeDisplayHelper.exe || set FAILED=1
+          exit /b %FAILED%
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: MacKeyBridge-Windows
+          path: Windows/*.exe
+          if-no-files-found: error
