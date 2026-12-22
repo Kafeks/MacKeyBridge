@@ -27,7 +27,7 @@ Mac clipboard            <--------------- clipboard sync (both ways) -----------
 - Pointer movement, tap and click (left, right, middle), drag, two-finger scroll (vertical + horizontal) with pointer speed, scroll speed and scroll-direction settings.
 - Keys are injected by scan code, so the active Windows layout decides the character (works in browsers, VS Code, Discord, terminals, most games).
 - **Fn tap = switch layout.** Layouts cycle in the order configured in the settings (ENG -> RUS -> ENG, more can be added).
-- **Mac Mode:** Left Command acts as Ctrl, Right Command acts as the Windows key, plus Mac-style shortcuts and text navigation.
+- **Mac Mode:** Command acts as Ctrl, or as the Windows key when pressed alone, plus Mac-style shortcuts and text navigation.
 - Tray icon showing the current layout (EN / RU) and connection state (grey / blue / green).
 - Settings window, **Keyboard Test** window (shows physical key, Mac keycode, scan code, VK, mapped action), log file, start with Windows.
 - No kernel drivers, no admin rights needed.
@@ -291,20 +291,20 @@ Settings are saved in the app's preferences (`UserDefaults`; with the bundle: `d
 
 | Mac | Windows |
 |---|---|
-| Left Command | Ctrl (`Cmd+C/V/X/Z/A/S/W/T/F...` -> `Ctrl+...`) |
-| Right Command | Windows key |
+| Command (left or right) | Ctrl (`Cmd+C/V/X/Z/A/S/W/T/F...` -> `Ctrl+...`), also for clicks and scrolling |
+| Command pressed alone | Windows key |
+| `Opt+Cmd+key` | `Win+key` (`Opt+Cmd+E` = Explorer, `Opt+Cmd+L` = lock) |
 | Option | Alt (right Option = Right Alt / AltGr) |
 | Control, Shift, Caps Lock | Ctrl, Shift, Caps Lock |
-| `Cmd+Q` | `Alt+F4` |
 | `Cmd+Tab` | `Alt+Tab` (switcher stays open while Command is held) |
-| `Cmd+Space` | `Win+S` |
 | `Cmd+M` | `Win+Down` |
-| `Cmd+Ctrl+Q` | `Win+L` |
-| `Cmd+Opt+Esc` | `Ctrl+Shift+Esc` |
+| `Cmd+Q`, `Cmd+Space`, `Cmd+Opt+Esc` | not sent, they stay on the Mac |
 | `Cmd+Shift+3` / `Cmd+Shift+4` | `PrintScreen` / `Win+Shift+S` |
 | `Cmd+Left/Right/Up/Down` | `Home` / `End` / `Ctrl+Home` / `Ctrl+End` |
 | `Option+Left/Right/Backspace` | `Ctrl+Left` / `Ctrl+Right` / `Ctrl+Backspace` |
 | Volume, Play/Pause, Next/Previous | Windows media keys |
+
+The Command shortcuts are translated on the Mac (window -> **Keyboard** tab -> *Keyboard Shortcuts*). With that switch or *Command → Control* off, the raw keys are sent and the Windows app translates Command itself, by its own rules (there right Command is the Windows key).
 
 Every keyboard group can be turned off in **Settings -> Keyboard** on Windows. With Mac Mode off, Command is simply the Windows key.
 

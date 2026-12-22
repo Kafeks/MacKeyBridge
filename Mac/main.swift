@@ -1498,6 +1498,7 @@ final class Forwarder {
             return nil
 
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            if type != .mouseMoved { mapper.noteCommandUsed() }
             guard mouse.enabled else { return Unmanaged.passUnretained(event) }
             capture.checkDrift(event.location)
             accX += event.getDoubleValueField(.mouseEventDeltaX) * mouse.pointerSpeed
@@ -1510,6 +1511,7 @@ final class Forwarder {
             return nil
 
         case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
+            mapper.noteCommandUsed()  // Command+click is Ctrl+click, not a lone Command
             guard mouse.enabled else { return Unmanaged.passUnretained(event) }
             var button: UInt8 = 2
             switch type {
@@ -1533,6 +1535,8 @@ final class Forwarder {
             return Unmanaged.passUnretained(event)  // pressed on the Mac before forwarding started
 
         case .scrollWheel:
+            // Inertia after the fingers are lifted does not count: a Command tap meanwhile is still a lone Command.
+            if event.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0 { mapper.noteCommandUsed() }
             guard mouse.enabled else { return Unmanaged.passUnretained(event) }
             return handleScroll(event)
 
@@ -1751,9 +1755,16 @@ func runSelfTests() -> Int32 {
     _ = map.modifierUp(55)
     _ = map.modifierDown(55)
     let tabPlan = map.keyDown(48, isRepeat: false)
-    check("Cmd+Tab emits an Alt+Tab chord", tabPlan == .events([up(59), down(58), down(48), up(48), up(58), down(59)])
-          && map.keyUp(48) == .events([]))
-    _ = map.modifierUp(55)
+    check("Cmd+Tab turns Ctrl into Alt and taps Tab", tabPlan == .events([up(59), down(58), down(48)])
+          && map.keyUp(48) == .events([up(48)]))
+    check("the switcher stays open while Cmd is held", map.keyDown(48, isRepeat: false) == .events([down(48)])
+          && map.keyUp(48) == .events([up(48)]))
+    check("arrows move inside the open switcher", map.keyDown(123, isRepeat: false) == .events([down(123)])
+          && map.keyUp(123) == .events([up(123)]))
+    check("releasing Cmd closes the switcher, no Windows key", map.modifierUp(55) == .events([up(58)]))
+    check("Cmd is Ctrl again after the switcher", map.modifierDown(55) == [down(59)]
+          && map.keyDown(8, isRepeat: false) == .events([down(8)]) && map.keyUp(8) == .events([up(8)])
+          && map.modifierUp(55) == .events([up(59)]))
     _ = map.modifierDown(55)
     _ = map.modifierDown(58)
     check("Cmd+Option+Escape stays on the Mac", map.keyDown(53, isRepeat: false) == .leaveOnMac)
@@ -1777,6 +1788,33 @@ func runSelfTests() -> Int32 {
     _ = used.keyDown(8, isRepeat: false)
     _ = used.keyUp(8)
     check("Command used for a shortcut is not a Windows key", used.modifierUp(55) == .events([up(59)]))
+    let click = KeyboardMapper()
+    _ = click.modifierDown(55)
+    click.noteCommandUsed()
+    check("Command used for a click or scroll is not a Windows key", click.modifierUp(55) == .events([up(59)]))
+    click.noteCommandUsed()
+    _ = click.modifierDown(55)
+    check("a click before Command does not count", click.modifierUp(55) == .events([up(59), down(54), up(54)]))
+    let nav = KeyboardMapper()
+    _ = nav.modifierDown(55)
+    check("Cmd+Left / Right -> Home / End", nav.keyDown(123, isRepeat: false) == .events([up(59), down(115), up(115), down(59)])
+          && nav.keyDown(123, isRepeat: true) == .events([]) && nav.keyUp(123) == .events([])
+          && nav.keyDown(124, isRepeat: false) == .events([up(59), down(119), up(119), down(59)])
+          && nav.keyUp(124) == .events([]))
+    check("Cmd+Up / Down -> Ctrl+Home / End", nav.keyDown(126, isRepeat: false) == .events([down(115)])
+          && nav.keyUp(126) == .events([up(115)]) && nav.keyDown(125, isRepeat: false) == .events([down(119)])
+          && nav.keyUp(125) == .events([up(119)]))
+    check("Cmd+M -> Win+Down", nav.keyDown(46, isRepeat: false)
+          == .events([up(59), down(54), down(125), up(125), up(54), down(59)]) && nav.keyUp(46) == .events([]))
+    _ = nav.modifierDown(56)
+    check("Cmd+Shift+Left keeps Shift", nav.keyDown(123, isRepeat: false) == .events([up(59), down(115), up(115), down(59)])
+          && nav.keyUp(123) == .events([]))
+    check("Cmd+Shift+3 -> PrintScreen", nav.keyDown(20, isRepeat: false)
+          == .events([up(59), up(56), down(105), up(105), down(59), down(56)]) && nav.keyUp(20) == .events([]))
+    check("Cmd+Shift+4 -> Win+Shift+S", nav.keyDown(21, isRepeat: false)
+          == .events([up(59), down(54), down(1), up(1), up(54), down(59)]) && nav.keyUp(21) == .events([]))
+    _ = nav.modifierUp(56)
+    check("Command is still released once after the shortcuts", nav.modifierUp(55) == .events([up(59)]))
     let winMap = KeyboardMapper()
     _ = winMap.modifierDown(55)
     _ = winMap.modifierDown(58)
@@ -1794,6 +1832,11 @@ func runSelfTests() -> Int32 {
     var off = ShortcutMappingOptions()
     off.enabled = false
     let raw = KeyboardMapper(options: off)
+    var rawCmd = ShortcutMappingOptions()
+    rawCmd.commandToControl = false
+    let win = KeyboardMapper(options: rawCmd)
+    _ = win.modifierDown(55)
+    check("with Command -> Control off, Windows translates Cmd+Left", win.keyDown(123, isRepeat: false) == .events([down(123)]))
     check("mapping off forwards raw keys", raw.modifierDown(55) == [down(55)] && raw.modifierUp(55) == .events([up(55)]))
 
     // 14: clipboard frames (protocol 3).

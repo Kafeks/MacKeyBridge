@@ -32,6 +32,17 @@ private let mkKeyQ: UInt16 = 12
 private let mkKeyTab: UInt16 = 48
 private let mkKeySpace: UInt16 = 49
 private let mkKeyEscape: UInt16 = 53
+private let mkKeyS: UInt16 = 1
+private let mkKeyM: UInt16 = 46
+private let mkKey3: UInt16 = 20
+private let mkKey4: UInt16 = 21
+private let mkLeftArrow: UInt16 = 123
+private let mkRightArrow: UInt16 = 124
+private let mkDownArrow: UInt16 = 125
+private let mkUpArrow: UInt16 = 126
+private let mkHome: UInt16 = 115
+private let mkEnd: UInt16 = 119
+private let mkPrintScreen: UInt16 = 105  // F13: the Windows app maps it to PrintScreen
 
 /// Translates physical Mac keys into the key codes that are put on the wire. The protocol itself is untouched:
 /// the Windows side sees ordinary key-down / key-up packets, only with different key codes where a shortcut applies.
@@ -46,6 +57,8 @@ final class KeyboardMapper {
     private var bindings: [UInt16: [UInt16]] = [:]
     private var consumed = Set<UInt16>()
     private var cmdUsed = Set<UInt16>()
+    /// Command keys that currently stand for Alt because the Windows Alt+Tab switcher is open.
+    private var switcherCommands = Set<UInt16>()
 
     init(options: ShortcutMappingOptions = ShortcutMappingOptions()) {
         self.options = options
@@ -57,6 +70,7 @@ final class KeyboardMapper {
         bindings.removeAll()
         consumed.removeAll()
         cmdUsed.removeAll()
+        switcherCommands.removeAll()
     }
 
     func isModifier(_ code: UInt16) -> Bool { mkModifierCodes.contains(code) }
@@ -68,18 +82,30 @@ final class KeyboardMapper {
 
     func modifierDown(_ code: UInt16) -> [WireKeyEvent] {
         guard isModifier(code), physical.insert(code).inserted else { return [] }
+        if !switcherCommands.isEmpty && (code == mkLeftCommand || code == mkRightCommand) {
+            switcherCommands.insert(code)  // the switcher stays open until every Command key is up
+            return []
+        }
         return press(wireCode(forModifier: code))
     }
 
     func modifierUp(_ code: UInt16) -> KeyEventPlan {
         guard isModifier(code), physical.remove(code) != nil else { return .leaveOnMac }
-        var events = lift(wireCode(forModifier: code))
-        // A Command key that was never combined with another key is the Windows key, not Ctrl.
         let wasUsed = cmdUsed.remove(code) != nil
+        if switcherCommands.remove(code) != nil {  // its Ctrl was lifted when the switcher opened
+            return .events(switcherCommands.isEmpty ? lift(mkLeftOption) : [])
+        }
+        var events = lift(wireCode(forModifier: code))
+        // A Command key that was never combined with anything is the Windows key, not Ctrl.
         if options.enabled && (code == mkLeftCommand || code == mkRightCommand) && !wasUsed {
             events.append(contentsOf: [.down(code: mkWin, repeat: false), .up(code: mkWin)])
         }
         return .events(events)
+    }
+
+    /// Command was combined with a key, click, drag or scroll: releasing it must not open the Start menu.
+    func noteCommandUsed() {
+        for c in [mkLeftCommand, mkRightCommand] where physical.contains(c) { cmdUsed.insert(c) }
     }
 
     func keyDown(_ code: UInt16, isRepeat: Bool) -> KeyEventPlan {
@@ -92,13 +118,14 @@ final class KeyboardMapper {
             if consumed.contains(code) { return .events([]) }  // auto-repeat of a chord key
 
             // Any key press means Command was used as a modifier, so it must not turn into a Windows key on release.
-            if cmd {
-                for c in [mkLeftCommand, mkRightCommand] where physical.contains(c) { cmdUsed.insert(c) }
-            }
+            if cmd { noteCommandUsed() }
 
             if cmd && opt && code == mkKeyEscape { return .leaveOnMac }
             if cmd && !opt && code == mkKeySpace { return .leaveOnMac }
             if cmd && !opt && code == mkKeyQ { return .leaveOnMac }
+
+            // Switcher open: Alt is held on Windows, so Tab, arrows and Escape go through unchanged and control it.
+            if !switcherCommands.isEmpty { return bind(code, to: code, isRepeat: isRepeat) }
 
             // Option+Command+key is the Windows-key hotkey layer: Win+E, Win+R, Win+L, Win+Tab, ...
             if cmd && opt {
@@ -107,8 +134,16 @@ final class KeyboardMapper {
             }
 
             if cmd && options.cmdTabToAltTab && code == mkKeyTab {
-                consumed.insert(code)
-                return .events(cmdTabChord())
+                let opened = openSwitcher()
+                guard case .events(let tab) = bind(code, to: code, isRepeat: isRepeat) else { return .events(opened) }
+                return .events(opened + tab)
+            }
+
+            // Command is already Ctrl on the wire, so the Windows app cannot recognize its own Command shortcuts
+            // any more: translate them here. With commandToControl off it still sees Command and does it itself.
+            if cmd && !opt && !ctrl && options.commandToControl,
+               let plan = commandShortcut(code, shift: shift, isRepeat: isRepeat) {
+                return plan
             }
 
             if cmd && shift && !opt && !ctrl && options.cmdShiftZToCtrlY && code == mkKeyZ {
@@ -170,34 +205,45 @@ final class KeyboardMapper {
     /// Lifts the currently held Command / Option translations, taps Win+key, then restores them. The Windows app
     /// maps wire code 54 to VK_RWIN, so no protocol or Windows-side change is needed.
     private func winChord(key: UInt16, isRepeat: Bool) -> [WireKeyEvent] {
-        var events: [WireKeyEvent] = []
-        var lifted: [UInt16] = []
-        for c in [mkLeftCommand, mkRightCommand, mkLeftOption, mkRightOption] where physical.contains(c) {
-            let wc = wireCode(forModifier: c)
-            events.append(.up(code: wc))
-            lifted.append(wc)
-        }
-        events.append(.down(code: mkWin, repeat: false))
-        events.append(.down(code: key, repeat: isRepeat))
-        events.append(.up(code: key))
-        events.append(.up(code: mkWin))
-        for wc in lifted { events.append(.down(code: wc, repeat: false)) }
-        return events
+        return withLifted([mkLeftCommand, mkRightCommand, mkLeftOption, mkRightOption],
+                          [.down(code: mkWin, repeat: false), .down(code: key, repeat: isRepeat),
+                           .up(code: key), .up(code: mkWin)])
     }
 
-    private func cmdTabChord() -> [WireKeyEvent] {
-        var events: [WireKeyEvent] = []
-        var lifted: [UInt16] = []
-        for cmd in [mkLeftCommand, mkRightCommand] where physical.contains(cmd) {
-            let wc = wireCode(forModifier: cmd)
-            events.append(.up(code: wc))
-            lifted.append(wc)
+    /// Releases those of `modifiers` that are held, sends `chord`, then presses them again.
+    private func withLifted(_ modifiers: [UInt16], _ chord: [WireKeyEvent]) -> [WireKeyEvent] {
+        let lifted = modifiers.filter { physical.contains($0) }.map { wireCode(forModifier: $0) }
+        return lifted.map { .up(code: $0) } + chord + lifted.map { .down(code: $0, repeat: false) }
+    }
+
+    /// Mac shortcuts that are not simply "Command = Ctrl". nil = not one of them.
+    private func commandShortcut(_ code: UInt16, shift: Bool, isRepeat: Bool) -> KeyEventPlan? {
+        let commands = [mkLeftCommand, mkRightCommand]
+        let events: [WireKeyEvent]
+        switch code {
+        // Shift stays pressed for the arrows, so Command+Shift+arrow extends the selection.
+        case mkUpArrow: return bind(code, to: mkHome, isRepeat: isRepeat)   // Ctrl is already held: Ctrl+Home
+        case mkDownArrow: return bind(code, to: mkEnd, isRepeat: isRepeat)
+        case mkLeftArrow: events = withLifted(commands, [.down(code: mkHome, repeat: false), .up(code: mkHome)])
+        case mkRightArrow: events = withLifted(commands, [.down(code: mkEnd, repeat: false), .up(code: mkEnd)])
+        case mkKeyM where !shift: events = winChord(key: mkDownArrow, isRepeat: false)
+        case mkKey3 where shift:
+            events = withLifted(commands + [56, 60], [.down(code: mkPrintScreen, repeat: false), .up(code: mkPrintScreen)])
+        case mkKey4 where shift: events = winChord(key: mkKeyS, isRepeat: false)  // Shift is held: Win+Shift+S
+        default: return nil
         }
-        events.append(.down(code: mkLeftOption, repeat: false))
-        events.append(.down(code: mkKeyTab, repeat: false))
-        events.append(.up(code: mkKeyTab))
-        events.append(.up(code: mkLeftOption))
-        for wc in lifted { events.append(.down(code: wc, repeat: false)) }
-        return events
+        consumed.insert(code)
+        return .events(events)
+    }
+
+    /// The Windows switcher stays open only while Alt is held: turn the held Command keys from Ctrl into Alt until
+    /// they are released (see modifierUp).
+    private func openSwitcher() -> [WireKeyEvent] {
+        var events: [WireKeyEvent] = []
+        for cmd in [mkLeftCommand, mkRightCommand] where physical.contains(cmd) {
+            events += lift(wireCode(forModifier: cmd))
+            switcherCommands.insert(cmd)
+        }
+        return events + press(mkLeftOption)
     }
 }
