@@ -64,6 +64,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "Display/DisplaySession.hpp"
+
 inline std::string narrow(const std::wstring& w) {
     if (w.empty()) return {};
     int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
@@ -137,7 +139,7 @@ void write(Level lvl, const char* fmt, ...)
 //   sends 0x40 HOST_INFO [type][len u8][UTF-8 hostname] once after a version-4 handshake.
 
 namespace proto {
-constexpr uint8_t  kVersion     = 4;  // newest protocol we speak
+constexpr uint8_t  kVersion     = 5;  // newest protocol we speak (5 adds virtual display streaming)
 constexpr uint8_t  kMinVersion  = 2;  // oldest client we still accept (keyboard + trackpad, no clipboard)
 constexpr uint16_t kDefaultPort = 47800;
 constexpr size_t   kNonceLen    = 16;
@@ -162,6 +164,11 @@ constexpr uint8_t kMouseWheel  = 0x22;
 constexpr uint8_t  kClipboard     = 0x30;
 constexpr uint8_t  kClipState     = 0x31;
 constexpr uint8_t  kHostInfo      = 0x40;
+constexpr uint8_t  kDispStatus    = 0x50;
+constexpr uint8_t  kDispStart     = 0x51;
+constexpr uint8_t  kDispKeyframe  = 0x52;
+constexpr uint8_t  kDispStop      = 0x53;
+constexpr uint8_t  kDispStats     = 0x54;
 constexpr size_t   kHostInfoMax   = 255;
 constexpr uint8_t  kClipText      = 1;
 constexpr uint8_t  kClipPng       = 2;
@@ -170,7 +177,7 @@ constexpr uint8_t  kClipFlagImages = 0x02;
 constexpr uint32_t kClipMaxBytes  = 20u * 1024u * 1024u;
 
 constexpr uint8_t kFlagRepeat   = 0x01;
-constexpr size_t  kMaxEventSize = 5;
+constexpr size_t  kMaxEventSize = 10;
 
 // Total length in bytes (including the type byte) of an event, or 0 for an unknown type.
 inline size_t eventLength(uint8_t type) {
@@ -183,6 +190,9 @@ inline size_t eventLength(uint8_t type) {
         case kMouseWheel:  return 5;
         case kMouseButton: return 3;
         case kClipState:   return 2;  // protocol 3 only (checked by the server); CLIPBOARD has its own reader
+        case kDispStart:   return 10; // protocol 5, Mac -> server
+        case kDispKeyframe:
+        case kDispStop:    return 1;
         default:           return 0;
     }
 }
@@ -219,6 +229,13 @@ struct Config {
 
     // --- Clipboard (protocol 3) ---
     bool clipboardSync = true;      // two-way clipboard sync with the Mac (text + images)
+
+    // --- Virtual display (protocol 5) ---
+    bool displayEnabled = false;
+    uint32_t displayWidth = 1920;
+    uint32_t displayHeight = 1080;
+    uint32_t displayFps = 60;
+    uint32_t displayQuality = 1;
 
     // --- Startup / misc ---
     bool minimizeToTray = true;
@@ -471,7 +488,14 @@ public:
     // clipboard sync on is connected (and accepts images, for kClipPng).
     bool sendClipboard(uint8_t kind, const std::vector<uint8_t>& data);
 
+    void sendDisplayStatus(const display::StreamStatus& status);
+    void sendDisplayStats(const display::StreamStats& stats);
+
     std::function<void()> onStatus;  // called from the network thread whenever the state changes
+    std::function<void()> onDisplayHello;
+    std::function<void(uint32_t width, uint32_t height, uint32_t fps, uint32_t quality, uint16_t udpPort)> onDisplayStart;
+    std::function<void()> onDisplayKeyframe;
+    std::function<void()> onDisplayStop;
     // Clipboard contents from the Mac; called on the network thread.
     std::function<void(uint8_t kind, std::vector<uint8_t>&& data)> onClipboard;
 
@@ -543,7 +567,8 @@ constexpr UINT kMsgShowSettings = WM_APP + 5;
 
 namespace UI {
 // Creates the tray icon + hidden main window, runs the message loop. Returns the exit code.
-int run(HINSTANCE inst, LanguageManager& lang, KeyboardManager& kb, NetworkServer& net, bool showSettings);
+int run(HINSTANCE inst, LanguageManager& lang, KeyboardManager& kb, NetworkServer& net,
+        display::DisplaySession& display, bool showSettings);
 }  // namespace UI
 
 namespace Log {
@@ -695,6 +720,12 @@ bool Settings::load() {
 
         c.clipboardSync = B(L"Clipboard", L"sync", c.clipboardSync);
 
+        c.displayEnabled = B(L"Display", L"enabled", c.displayEnabled);
+        c.displayWidth = (uint32_t)GetPrivateProfileIntW(L"Display", L"width", (int)c.displayWidth, P);
+        c.displayHeight = (uint32_t)GetPrivateProfileIntW(L"Display", L"height", (int)c.displayHeight, P);
+        c.displayFps = (uint32_t)GetPrivateProfileIntW(L"Display", L"fps", (int)c.displayFps, P);
+        c.displayQuality = (uint32_t)GetPrivateProfileIntW(L"Display", L"quality", (int)c.displayQuality, P);
+
         c.minimizeToTray = B(L"Startup", L"minimizeToTray", c.minimizeToTray);
         c.debug = B(L"Startup", L"debug", c.debug);
     }
@@ -749,6 +780,12 @@ void Settings::save(const Config& c) const {
     putStr(P, L"Connection", L"secret", widen(c.secret));
 
     putStr(P, L"Clipboard", L"sync", b(c.clipboardSync));
+
+    putStr(P, L"Display", L"enabled", b(c.displayEnabled));
+    putInt(P, L"Display", L"width", (int)c.displayWidth);
+    putInt(P, L"Display", L"height", (int)c.displayHeight);
+    putInt(P, L"Display", L"fps", (int)c.displayFps);
+    putInt(P, L"Display", L"quality", (int)c.displayQuality);
 
     putStr(P, L"Startup", L"minimizeToTray", b(c.minimizeToTray));
     putStr(P, L"Startup", L"debug", b(c.debug));
@@ -1800,6 +1837,7 @@ void NetworkServer::serve(SOCKET s, const std::string& peer, uint8_t version) {
     std::thread writer(&NetworkServer::writerLoop, this, s);
     LOG_INFO("Connected to MacBook (%s, protocol %u%s)", peer.c_str(), (unsigned)version,
              version >= 3 ? "" : ", no clipboard sync - update the Mac app");
+    if (version >= 5 && onDisplayHello) onDisplayHello();
     notify();
 
     uint8_t ev[proto::kMaxEventSize];
@@ -1822,6 +1860,7 @@ void NetworkServer::serve(SOCKET s, const std::string& peer, uint8_t version) {
         }
         size_t len = proto::eventLength(ev[0]);
         if (ev[0] == proto::kClipState && version < 3) len = 0;
+        if ((ev[0] == proto::kDispStart || ev[0] == proto::kDispKeyframe || ev[0] == proto::kDispStop) && version < 5) len = 0;
         if (len == 0) {
             LOG_WARN("Unknown packet type 0x%02X from %s, dropping connection", ev[0], peer.c_str());
             break;
@@ -1866,12 +1905,28 @@ void NetworkServer::serve(SOCKET s, const std::string& peer, uint8_t version) {
                 notify();
                 break;
             }
+            case proto::kDispStart: {
+                const uint32_t w = (uint32_t)(ev[1] | (ev[2] << 8));
+                const uint32_t h = (uint32_t)(ev[3] | (ev[4] << 8));
+                const uint32_t fps = std::min<uint32_t>(ev[5], 120);
+                const uint32_t quality = std::min<uint32_t>(ev[6], 2);
+                const uint16_t udpPort = (uint16_t)(ev[8] | (ev[9] << 8));
+                if ((ev[7] & 0x01) && onDisplayStart) onDisplayStart(w, h, fps, quality, udpPort);
+                break;
+            }
+            case proto::kDispKeyframe:
+                if (onDisplayKeyframe) onDisplayKeyframe();
+                break;
+            case proto::kDispStop:
+                if (onDisplayStop) onDisplayStop();
+                break;
             default:
                 bad = true;
                 break;
         }
     }
     kb_.onAllUp();  // never leave keys stuck after a disconnect
+    if (version >= 5 && onDisplayStop) onDisplayStop();
     {
         std::lock_guard<std::mutex> lk(mu_);
         client_.clear();
@@ -1925,6 +1980,27 @@ NetworkServer::ClipPeer NetworkServer::clipPeer() const {
     p.on = peerClip_;
     p.images = peerImages_;
     return p;
+}
+
+void NetworkServer::sendDisplayStatus(const display::StreamStatus& status) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (active_ == INVALID_SOCKET || outClosed_ || version_ < 5) return;
+    const uint16_t w = (uint16_t)std::min<uint32_t>(status.width, 65535);
+    const uint16_t h = (uint16_t)std::min<uint32_t>(status.height, 65535);
+    const uint8_t state = (uint8_t)status.state;
+    const uint8_t fps = (uint8_t)std::min<uint32_t>(status.fps, 255);
+    queueLocked({proto::kDispStatus, state, (uint8_t)(w & 0xFF), (uint8_t)(w >> 8), (uint8_t)(h & 0xFF),
+                 (uint8_t)(h >> 8), fps, 0, 0, 0});
+}
+
+void NetworkServer::sendDisplayStats(const display::StreamStats& stats) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (active_ == INVALID_SOCKET || outClosed_ || version_ < 5) return;
+    const uint16_t kbps = std::min<uint16_t>(stats.bitrateKbps, 65535);
+    const uint16_t drops = std::min<uint16_t>(stats.droppedFrames, 65535);
+    const uint16_t rtt = std::min<uint16_t>(stats.rttMs, 65535);
+    queueLocked({proto::kDispStats, stats.fps, (uint8_t)(kbps & 0xFF), (uint8_t)(kbps >> 8), stats.encodeMs,
+                 (uint8_t)(drops & 0xFF), (uint8_t)(drops >> 8), (uint8_t)(rtt & 0xFF), (uint8_t)(rtt >> 8)});
 }
 
 void NetworkServer::setClipboardEnabled(bool on) {
@@ -2449,7 +2525,7 @@ struct ClipIn {
     std::vector<uint8_t> data;
 };
 
-enum : int { ID_ENABLE = 100, ID_DISABLE, ID_SETTINGS, ID_TEST, ID_AUTOSTART, ID_CLIPBOARD, ID_EXIT };
+enum : int { ID_ENABLE = 100, ID_DISABLE, ID_SETTINGS, ID_TEST, ID_AUTOSTART, ID_CLIPBOARD, ID_DISPLAY, ID_EXIT };
 
 enum : int {
     IDC_TAB = 200,
@@ -2457,6 +2533,7 @@ enum : int {
     IDC_LANG1, IDC_LANG2, IDC_LANG3, IDC_METHOD, IDC_CURLANG, IDC_DETECT,
     IDC_ADDR, IDC_PORT, IDC_SECRET, IDC_STATUS, IDC_LOCALIPS, IDC_CMDLINE,
     IDC_AUTOSTART, IDC_MINTRAY, IDC_DEBUG, IDC_CLIPSYNC, IDC_CLIPSTATUS,
+    IDC_DISPENABLE, IDC_DISPW, IDC_DISPH, IDC_DISPFPS, IDC_DISPQUAL, IDC_DISPSTATUS,
     IDC_SAVE, IDC_CLOSE, IDC_OPENTEST,
     IDC_DRYRUN, IDC_PHYS, IDC_DET, IDC_SCAN, IDC_VK, IDC_MAPPED, IDC_LOG
 };
@@ -2467,6 +2544,7 @@ struct AppState {
     LanguageManager* lang = nullptr;
     KeyboardManager* kb = nullptr;
     NetworkServer* net = nullptr;
+    display::DisplaySession* display = nullptr;
     TrayIcon tray;
     HFONT font = nullptr, bigFont = nullptr;
     HBRUSH white = nullptr;
@@ -2559,10 +2637,27 @@ std::wstring clipStatusText() {
     return t;
 }
 
+std::wstring displayStatusText() {
+    auto c = Settings::instance().get();
+    if (!c->displayEnabled) return L"Virtual display: off";
+    if (!S.display) return L"Virtual display: unavailable";
+    const auto st = S.display->status();
+    switch (st.state) {
+        case display::StreamState::Starting: return L"Virtual display: starting";
+        case display::StreamState::Streaming:
+            return L"Virtual display: streaming " + std::to_wstring(st.width) + L"x" + std::to_wstring(st.height) +
+                   L" @" + std::to_wstring(st.fps);
+        case display::StreamState::Error:
+            return L"Virtual display error: " + widen(st.message);
+        default: return L"Virtual display: waiting for the Mac";
+    }
+}
+
 void refreshSettingsStatus() {
     if (!S.settings) return;
     SetDlgItemTextW(S.settings, IDC_STATUS, statusText().c_str());
     SetDlgItemTextW(S.settings, IDC_CLIPSTATUS, clipStatusText().c_str());
+    SetDlgItemTextW(S.settings, IDC_DISPSTATUS, displayStatusText().c_str());
     LANGID l = langOf(currentForeignLayout());
     std::wstring t = L"Current Windows layout: " + LanguageManager::code3(l) + L"  (" +
                      LanguageManager::displayName(l) + L")";
@@ -2586,6 +2681,7 @@ void applyConfig() {
     auto c = Settings::instance().get();
     Log::setDebug(c->debug);
     S.net->setClipboardEnabled(c->clipboardSync);  // announced to the Mac (now, and on every new connection)
+    if (!c->displayEnabled && S.display) S.display->stop();
     const std::string key = c->bindAddress + ":" + std::to_string(c->port) + "/" + c->secret;
     if (c->enabled) {
         if (!S.net->running() || key != S.lastNetKey) {
@@ -2669,6 +2765,11 @@ void loadUi(HWND h) {
     chk(IDC_MINTRAY, c.minimizeToTray);
     chk(IDC_DEBUG, c.debug);
     chk(IDC_CLIPSYNC, c.clipboardSync);
+    chk(IDC_DISPENABLE, c.displayEnabled);
+    SetDlgItemTextW(h, IDC_DISPW, std::to_wstring(c.displayWidth).c_str());
+    SetDlgItemTextW(h, IDC_DISPH, std::to_wstring(c.displayHeight).c_str());
+    SetDlgItemTextW(h, IDC_DISPFPS, std::to_wstring(c.displayFps).c_str());
+    SendMessageW(GetDlgItem(h, IDC_DISPQUAL), CB_SETCURSEL, (WPARAM)std::min<uint32_t>(c.displayQuality, 2), 0);
 
     std::wstring ips;
     for (const auto& ip : S.ips) ips += (ips.empty() ? L"" : L", ") + widen(ip);
@@ -2730,6 +2831,13 @@ bool saveUi(HWND h) {
     c.debug = on(IDC_DEBUG);
     c.clipboardSync = on(IDC_CLIPSYNC);
 
+    c.displayEnabled = on(IDC_DISPENABLE);
+    c.displayWidth = (uint32_t)std::clamp(_wtoi(dlgText(h, IDC_DISPW).c_str()), 640, 7680);
+    c.displayHeight = (uint32_t)std::clamp(_wtoi(dlgText(h, IDC_DISPH).c_str()), 480, 4320);
+    c.displayFps = (uint32_t)std::clamp(_wtoi(dlgText(h, IDC_DISPFPS).c_str()), 30, 120);
+    c.displayQuality = (uint32_t)SendMessageW(GetDlgItem(h, IDC_DISPQUAL), CB_GETCURSEL, 0, 0);
+    if (c.displayQuality > 2) c.displayQuality = 1;
+
     setAutostart(on(IDC_AUTOSTART));
     Settings::instance().set(c);  // saves + applyConfig()
     return true;
@@ -2744,8 +2852,8 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             S.pages.clear();
             S.ips = localIPv4();
             S.tab = ctl(h, WC_TABCONTROLW, L"", WS_TABSTOP | WS_CLIPSIBLINGS, 8, 8, 524, 380, IDC_TAB);
-            const wchar_t* names[] = {L"Keyboard", L"Languages", L"Connection", L"Startup"};
-            for (int i = 0; i < 4; ++i) {
+            const wchar_t* names[] = {L"Keyboard", L"Languages", L"Connection", L"Display", L"Startup"};
+            for (int i = 0; i < 5; ++i) {
                 TCITEMW it{};
                 it.mask = TCIF_TEXT;
                 it.pszText = (LPWSTR)names[i];

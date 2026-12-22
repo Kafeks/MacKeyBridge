@@ -9,7 +9,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 
 SWIFT_TARGET="$(uname -m)-apple-macosx12.0"
-swiftc -O -target "$SWIFT_TARGET" main.swift Clipboard.swift KeyboardMapping.swift Diagnostics.swift UI.swift -o "$APP/Contents/MacOS/MacKeyBridge"
+swiftc -O -target "$SWIFT_TARGET" main.swift Clipboard.swift KeyboardMapping.swift Diagnostics.swift DisplayProtocol.swift DisplayViewer.swift UI.swift -o "$APP/Contents/MacOS/MacKeyBridge"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

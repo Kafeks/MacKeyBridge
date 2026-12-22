@@ -143,6 +143,29 @@ final class AppModel: ObservableObject {
     @Published private(set) var remoteClipboard: Bool?
     @Published private(set) var lastTransfer: ClipTransfer?
 
+    // Display streaming (viewer side)
+    @Published var displayEnabled = prefs.displayEnabled {
+        didSet { prefs.displayEnabled = displayEnabled; if !displayEnabled { gApp?.stopDisplayViewer() } else { gApp?.requestDisplayStart() } }
+    }
+    @Published var displayFullscreen = prefs.displayFullscreen {
+        didSet { prefs.displayFullscreen = displayFullscreen; prefs.displayFullscreen = displayFullscreen }
+    }
+    @Published var displayQuality = prefs.displayQuality {
+        didSet { prefs.displayQuality = displayQuality; prefs.displayQuality = displayQuality; gApp?.requestDisplayStart() }
+    }
+    @Published var displayFps = prefs.displayFps {
+        didSet { prefs.displayFps = displayFps; prefs.displayFps = displayFps; gApp?.requestDisplayStart() }
+    }
+    @Published var displayWidth = prefs.displayWidth {
+        didSet { prefs.displayWidth = displayWidth; prefs.displayWidth = displayWidth; gApp?.requestDisplayStart() }
+    }
+    @Published var displayHeight = prefs.displayHeight {
+        didSet { prefs.displayHeight = displayHeight; prefs.displayHeight = displayHeight; gApp?.requestDisplayStart() }
+    }
+    @Published private(set) var displayStatus = DisplayStatus(state: .off, width: 0, height: 0, fps: 0, udpPort: 0, token: Data())
+    @Published private(set) var displayStats = DisplayStats()
+    @Published private(set) var displayViewerStats = DisplayViewer.Stats()
+
     // Permissions
     @Published private(set) var axGranted = false
     @Published private(set) var imGranted = false
@@ -217,6 +240,16 @@ final class AppModel: ObservableObject {
         let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.tickActivity() }
         RunLoop.main.add(t, forMode: .common)
         activityTimer = t
+    }
+
+    func updateDisplay(status: DisplayStatus) {
+        displayStatus = status
+    }
+    func updateDisplay(stats: DisplayStats) {
+        displayStats = stats
+    }
+    func updateDisplay(viewer: DisplayViewer.Stats) {
+        displayViewerStats = viewer
     }
 
     private func tickActivity() {
@@ -514,7 +547,7 @@ enum ThemePreset: Int, CaseIterable, Identifiable, Hashable {
 }
 
 enum MainTab: Int, CaseIterable, Identifiable {
-    case connect = 0, keyboard = 1, trackpad = 2, clipboard = 3, appearance = 4, more = 5, diagnostics = 6
+    case connect = 0, keyboard = 1, trackpad = 2, clipboard = 3, displays = 4, appearance = 5, more = 6, diagnostics = 7
     var id: Int { rawValue }
     var title: String {
         switch self {
@@ -522,6 +555,7 @@ enum MainTab: Int, CaseIterable, Identifiable {
         case .keyboard: return "Keyboard"
         case .trackpad: return "Trackpad"
         case .clipboard: return "Clipboard"
+        case .displays: return "Displays"
         case .appearance: return "Look"
         case .more: return "More"
         case .diagnostics: return "Diagnostics"
@@ -533,6 +567,7 @@ enum MainTab: Int, CaseIterable, Identifiable {
         case .keyboard: return "keyboard"
         case .trackpad: return "hand.point.up.left"
         case .clipboard: return "doc.on.clipboard"
+        case .displays: return "display"
         case .appearance: return "paintbrush.fill"
         case .more: return "ellipsis.circle"
         case .diagnostics: return "waveform.path.ecg"
@@ -749,6 +784,8 @@ struct MainView: View {
                     ScrollView { TrackpadCard(model: model).padding(16) }
                 case .clipboard:
                     ScrollView { ClipboardCard(model: model).padding(16) }
+                case .displays:
+                    ScrollView { DisplaysCard(model: model).padding(16) }
                 case .appearance:
                     ScrollView { AppearanceCard(model: model).padding(16) }
                 case .more:
@@ -1810,6 +1847,90 @@ struct TrackpadCard: View {
             .opacity(model.forwardMouse ? 1 : 0.5)
             .animation(.easeInOut(duration: 0.2), value: model.forwardMouse)
             .animation(.easeInOut(duration: 0.2), value: model.swipeNav)
+        }
+    }
+}
+
+// MARK: - Displays
+
+struct DisplaysCard: View {
+    @ObservedObject var model: AppModel
+
+    private var stateText: String {
+        switch model.displayStatus.state {
+        case .off: return "Off"
+        case .starting: return "Starting…"
+        case .streaming: return "Streaming"
+        case .error: return "Error"
+        }
+    }
+
+    private var stateColor: Color {
+        switch model.displayStatus.state {
+        case .off: return .secondary
+        case .starting: return .orange
+        case .streaming: return .green
+        case .error: return .red
+        }
+    }
+
+    var body: some View {
+        Card("Virtual Display", symbol: "display", tint: .blue, accessory: {
+            Toggle("", isOn: $model.displayEnabled).toggleStyle(.switch).labelsHidden()
+                .help("Show the Windows virtual monitor on this Mac")
+        }) {
+            Text("Windows creates a real extra monitor; this Mac shows it in a full-screen viewer. Keyboard, mouse and clipboard forwarding stay independent.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 8) {
+                SettingRow("Status") { StatusBadge(text: stateText, color: stateColor) }
+                SettingRow("Windows monitor") {
+                    let s = model.displayStatus
+                    Text(s.width > 0 ? "\(s.width)×\(s.height) @ \(s.fps) Hz" : "Not configured")
+                        .font(.callout.monospacedDigit())
+                }
+                SettingRow("Stream") { StatusBadge(text: model.displayViewerStats.status, color: model.displayStatus.state == .streaming ? .green : .secondary) }
+                SettingRow("FPS / bitrate") {
+                    Text("\(Int(model.displayViewerStats.fps)) fps · \(String(format: "%.1f", model.displayViewerStats.bitrateMbps)) Mbps")
+                        .font(.callout.monospacedDigit())
+                }
+                SettingRow("Decode / frames") {
+                    Text("\(Int(model.displayViewerStats.decodeMs)) ms · \(model.displayViewerStats.frames) frames · \(model.displayViewerStats.dropped) dropped")
+                        .font(.callout.monospacedDigit())
+                }
+                Divider().padding(.vertical, 2)
+                SwitchRow(title: "Full-screen viewer", detail: "Hide the menu bar and Dock on this display.", isOn: $model.displayFullscreen)
+                SettingRow("Quality") {
+                    Picker("", selection: $model.displayQuality) {
+                        ForEach(DisplayQuality.allCases) { Text($0.title).tag($0.rawValue) }
+                    }
+                    .labelsHidden().pickerStyle(.menu).frame(width: 150)
+                }
+                SettingRow("Resolution offered to Windows") {
+                    HStack {
+                        TextField("Width", value: Binding(get: { model.displayWidth }, set: { model.displayWidth = $0 }), format: .number)
+                            .frame(width: 70)
+                        Text("×")
+                        TextField("Height", value: Binding(get: { model.displayHeight }, set: { model.displayHeight = $0 }), format: .number)
+                            .frame(width: 70)
+                        TextField("Hz", value: $model.displayFps, format: .number).frame(width: 50)
+                    }
+                    .textFieldStyle(.roundedBorder)
+                }
+                HStack {
+                    Button("Reconnect Display") { gApp?.requestDisplayStart() }
+                    Button("Disconnect Display") { model.displayEnabled = false; gApp?.stopDisplayViewer() }
+                }
+            }
+            .disabled(!model.displayEnabled)
+            .opacity(model.displayEnabled ? 1 : 0.55)
+
+            Label("Display streaming uses a separate UDP channel; large video packets never block keyboard, mouse or clipboard messages. Video is unencrypted - use a trusted local network.",
+                  systemImage: "info.circle")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
