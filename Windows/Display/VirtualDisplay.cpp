@@ -59,17 +59,21 @@ const char* resultMessage(uint16_t r) {
     }
 }
 
-// The adapter that belongs to the virtual display driver, e.g. "\\.\DISPLAY5".
+// The adapter that belongs to the virtual display driver, e.g. "\\.\DISPLAY5". A driver can have several entries:
+// prefer the one that is part of the desktop.
 bool findDevice(std::wstring& name, bool& attached) {
+    bool found = false;
+    attached = false;
     for (DWORD i = 0;; ++i) {
         DISPLAY_DEVICEW d{};
         d.cb = sizeof(d);
-        if (!EnumDisplayDevicesW(nullptr, i, &d, 0)) return false;
+        if (!EnumDisplayDevicesW(nullptr, i, &d, 0)) return found;
         const std::wstring text = std::wstring(d.DeviceString) + L"|" + d.DeviceID;
         if (!containsInsensitive(text, L"MttVDD") && !containsInsensitive(text, L"Virtual Display Driver")) continue;
-        name = d.DeviceName;
         attached = (d.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
-        return true;
+        if (attached || !found) name = d.DeviceName;
+        found = true;
+        if (attached) return true;
     }
 }
 

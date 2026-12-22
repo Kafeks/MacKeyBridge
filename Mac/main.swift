@@ -2204,7 +2204,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             switch m {
             case .displayStatus(let s):
                 DispatchQueue.main.async { [weak self] in
-                    self?.model.updateDisplay(status: s)
+                    guard let self = self else { return }
+                    // The PC reports "off" after every error too: keep the reason on the screen.
+                    if s.state == .off && self.model.displayEnabled && self.model.displayStatus.state == .error { return }
+                    self.model.updateDisplay(status: s)
                     if s.state == .error {
                         say("Virtual display: \(s.message)")
                         gDisplay.stop()

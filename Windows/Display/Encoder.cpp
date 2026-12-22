@@ -177,8 +177,7 @@ private:
             setUInt(CODECAPI_AVEncCommonMeanBitRate, bitrate_);
             setUInt(CODECAPI_AVEncMPVGOPSize, fps_ * 5);  // the Mac asks for a keyframe when it needs one earlier
             setUInt(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-            VARIANT v;
-            VariantInit(&v);
+            VARIANT v{};
             v.vt = VT_BOOL;
             v.boolVal = VARIANT_TRUE;
             codec_->SetValue(&CODECAPI_AVLowLatencyMode, &v);
@@ -237,8 +236,7 @@ private:
     }
 
     void setUInt(const GUID& key, ULONG value) {
-        VARIANT v;
-        VariantInit(&v);
+        VARIANT v{};
         v.vt = VT_UI4;
         v.ulVal = value;
         codec_->SetValue(&key, &v);
