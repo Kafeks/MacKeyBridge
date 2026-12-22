@@ -124,8 +124,18 @@ final class KeyboardMapper {
             if cmd && !opt && code == mkKeySpace { return .leaveOnMac }
             if cmd && !opt && code == mkKeyQ { return .leaveOnMac }
 
-            // Switcher open: Alt is held on Windows, so Tab, arrows and Escape go through unchanged and control it.
-            if !switcherCommands.isEmpty { return bind(code, to: code, isRepeat: isRepeat) }
+            // Switcher open: Alt is held on Windows, so Tab, Up / Down and Escape go through unchanged and control it.
+            // Left / Right do not: the Windows app reads Alt+Left as Option+Left (previous word), which would release
+            // Alt and close the switcher, so they are sent as Shift+Tab / Tab.
+            if !switcherCommands.isEmpty {
+                if code == mkRightArrow { return bind(code, to: mkKeyTab, isRepeat: isRepeat) }
+                if code == mkLeftArrow && bindings[code] == nil {
+                    consumed.insert(code)
+                    let tab: [WireKeyEvent] = [.down(code: mkKeyTab, repeat: false), .up(code: mkKeyTab)]
+                    return .events(shift ? tab : [.down(code: 56, repeat: false)] + tab + [.up(code: 56)])
+                }
+                return bind(code, to: code, isRepeat: isRepeat)
+            }
 
             // Option+Command+key is the Windows-key hotkey layer: Win+E, Win+R, Win+L, Win+Tab, ...
             if cmd && opt {
@@ -141,7 +151,8 @@ final class KeyboardMapper {
 
             // Command is already Ctrl on the wire, so the Windows app cannot recognize its own Command shortcuts
             // any more: translate them here. With commandToControl off it still sees Command and does it itself.
-            if cmd && !opt && !ctrl && options.commandToControl,
+            // A key that was already down before Command keeps its binding, so its release is still sent.
+            if cmd && !opt && !ctrl && options.commandToControl, bindings[code] == nil || isShortcutBinding(code),
                let plan = commandShortcut(code, shift: shift, isRepeat: isRepeat) {
                 return plan
             }
@@ -214,6 +225,11 @@ final class KeyboardMapper {
     private func withLifted(_ modifiers: [UInt16], _ chord: [WireKeyEvent]) -> [WireKeyEvent] {
         let lifted = modifiers.filter { physical.contains($0) }.map { wireCode(forModifier: $0) }
         return lifted.map { .up(code: $0) } + chord + lifted.map { .down(code: $0, repeat: false) }
+    }
+
+    /// The key is held as Command+Up / Down (Home / End on the wire), so its auto-repeat belongs to the shortcut.
+    private func isShortcutBinding(_ code: UInt16) -> Bool {
+        return (code == mkUpArrow && bindings[code] == [mkHome]) || (code == mkDownArrow && bindings[code] == [mkEnd])
     }
 
     /// Mac shortcuts that are not simply "Command = Ctrl". nil = not one of them.
