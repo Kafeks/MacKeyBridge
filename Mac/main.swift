@@ -2350,18 +2350,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func buildWindow() {
         var height: CGFloat = 760
         if let screen = NSScreen.main { height = min(height, screen.visibleFrame.height - 60) }
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: height),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: height),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         window.title = "MacKeyBridge"
         window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.toolbar = NSToolbar()  // empty: it moves the window buttons away from the corner, into the sidebar
+        window.toolbarStyle = .unified
         window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.contentMinSize = NSSize(width: 580, height: 540)
+        window.contentMinSize = NSSize(width: 820, height: 560)
         window.contentView = makeMainContentView(model: model)
         window.center()
-        window.setFrameAutosaveName("MacKeyBridgeMainWindowRedesign")
+        window.setFrameAutosaveName("MacKeyBridgeMainWindowSidebar")
     }
 
     func applyAppearance() {

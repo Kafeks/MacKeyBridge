@@ -20,7 +20,7 @@ Mac clipboard            <--------------- clipboard sync (both ways) -----------
 
 - Persistent TCP connection, a few bytes per event, auto-reconnect.
 - **Two-way clipboard sync:** copy text or an image on one computer, paste it on the other. See [Clipboard sync](#clipboard-sync).
-- **Native Mac window** (SwiftUI, light and dark mode): live Mac ⇄ Windows connection view, activity lights for keyboard, trackpad and clipboard, settings grouped by topic. See [The Mac window](#the-mac-window).
+- **Native Mac window** (SwiftUI, light and dark mode): live Mac ⇄ Windows connection view, switches for trackpad, clipboard and display that light up while data is sent, settings grouped by topic. See [The Mac window](#the-mac-window).
 - **Mouse forwarding with real capture:** while forwarding is on, the Mac cursor is detached and hidden, clicks and scrolling no longer reach macOS, and everything goes to the PC. See [Mouse forwarding](#mouse-forwarding-how-it-works).
 - **Emergency hotkey** (default `Control+Option+Command+W`, changeable) that works from any app, with three independent detection paths. See [Emergency hotkey](#emergency-hotkey).
 - **Swipe navigation:** two fingers left -> right = previous slide/page, right -> left = next, sent as arrow keys, Page Up / Page Down, or the **mouse side buttons** (Back / Forward). See [Swipe navigation](#swipe-navigation-slides-and-pages).
@@ -97,33 +97,34 @@ Tap **Fn** to switch the Windows layout. Trackpad: move = pointer, tap or click 
 
 ## The Mac window
 
-The window is written in SwiftUI (macOS 12+), has 12 built-in themes (each in a light and a dark version), an optional custom accent colour and a Liquid Glass toggle, and stays in the menu bar when closed. The main view has tabs: **Connect**, **Keyboard**, **Trackpad**, **Clipboard**, **Displays**, **Look**, **More** and **Diagnostics**. The sections below describe the classic settings layout; the same controls live in those tabs. From top to bottom:
+The window is written in SwiftUI (macOS 12+) and stays in the menu bar when closed. The sidebar on the left lists the pages; below them it shows the state of the connection and, on every page, **Start / Stop Forwarding** (or **Connect**).
 
-| Section | What it shows / does |
+| Page | What it shows / does |
 |---|---|
-| **Header** | *This Mac* and *Windows PC* with the link between them: grey dashes = not connected, moving orange dots = connecting, solid green = connected, a stream flowing towards the PC = forwarding. Below: the status in words, three **activity lights** (Keyboard, Trackpad, Clipboard) that light up while input or clipboard data is actually sent, and the big **Start / Stop Forwarding** button. |
-| **Connection** | Windows IP, port, secret (with a show/hide eye), status with the exact error, **Connect / Disconnect**, connect automatically at launch. Return in a field connects. The fields are locked while connected. |
-| **Keyboard** | The emergency hotkey shown as key caps, **Change…** (record a new one, `Esc` cancels) and **Reset**; short reminders of the Fn and Command mapping. |
+| **Home** | *This Mac* and *Windows PC* with the link between them: grey dashes = not connected, moving orange dots = connecting, solid green = connected, a stream flowing towards the PC = forwarding. The highlighted computer is the one you are controlling. Below: the status or the exact error in words, **Start / Stop Forwarding**, **Connect / Disconnect**, and tiles that switch the trackpad, the clipboard and the display on and off (a green dot = data is being sent right now). |
+| **Home → Connection** | Windows IP, port, secret (with a show/hide eye), connect automatically at launch. Return in a field connects. The fields are locked while connected. |
+| **Keyboard** | The emergency hotkey shown as key caps, **Change…** (record a new one, `Esc` cancels) and **Reset**; the translation of Mac shortcuts; short reminders of the key mapping. |
 | **Trackpad** | Switch to forward the trackpad at all, pointer and scroll speed, invert scrolling, and the swipe navigation options (distance, what a swipe sends, reverse). |
-| **Clipboard** | Switch for clipboard sync, *Include images*, the state of the Windows side (ready / off there / app too old) and the last transfer with direction, size and time. |
-| **Permissions** | Accessibility, Input Monitoring, Local Network with a green / red mark and **Open Settings…**. |
-| **Activity Log** | Collapsible log with copy and clear buttons. |
+| **Clipboard** | Switch for clipboard sync, *Include images*, the state of the Windows side (in sync / off there / app too old) and the last transfer with direction, size and time. |
+| **Display** | The [virtual display](#virtual-display-experimental): switch, live numbers of the stream, quality and resolution. |
+| **Appearance** | 12 themes, light / dark / system, *Liquid Glass* (the real one on macOS 26, a blur on older versions; off = solid panels) and an accent colour of your own. |
+| **Network** | See [Network diagnostics](#network-diagnostics). |
+| **Permissions** | Accessibility, Input Monitoring, Local Network with a green / red mark and **Open Settings…**; the activity log with copy and clear buttons. A red dot in the sidebar means that a permission is missing. |
 
 The menu bar item shows a keyboard symbol (dimmed when not connected, `→ PC` while forwarding) and has *Start/Stop Forwarding*, *Sync Clipboard*, *Open MacKeyBridge…* and *Quit*.
 
 ## Network diagnostics
 
-The **Diagnostics** tab measures the live connection without opening a second socket or changing keyboard/mouse forwarding. All values come from the running connection; none are hardcoded.
+The **Network** page measures the live connection without opening a second socket or changing keyboard/mouse forwarding. All values come from the running connection; none are hardcoded.
 
-- **Connection Overview:** status (Connected / Reconnecting / Disconnected), current RTT, connection quality, uptime and heartbeat loss.
-- **Performance:** a native SwiftUI line graph of the last 60 seconds by default, average RTT, min/max RTT, jitter, frames sent and frames received. High-latency samples are orange.
-- **Network Details:** Windows hostname (sent by protocol 4 servers), IP/port, negotiated protocol version, connection duration, last successful heartbeat and reconnection count.
-- **Diagnostics Logs:** timestamped DEBUG / INFO / WARNING / ERROR events with **Clear Logs** and **Export Diagnostics** (UTF-8 text file). Logs never contain keyboard input, clipboard contents, the HMAC secret or other payloads.
+- **Latency:** current RTT, a native SwiftUI line graph of the last 60 seconds by default (high-latency samples get an orange dot), average RTT, min/max RTT, jitter, connection quality, heartbeat loss and uptime.
+- **Details:** Windows hostname (sent by protocol 4 servers), IP/port, negotiated protocol version, last successful heartbeat, reconnection count, frames sent and received.
+- **Diagnostic log:** timestamped DEBUG / INFO / WARNING / ERROR events with **Clear** and **Export…** (UTF-8 text file). Logs never contain keyboard input, clipboard contents, the HMAC secret or other payloads.
 
 Sequence-numbered heartbeat metrics require protocol 4 on both sides. With a protocol 2 or 3 Windows app, the Mac keeps the original one-second keepalive and shows heartbeat metrics as unavailable; existing input forwarding and clipboard behavior are unchanged. A lightweight heartbeat is sent on the existing TCP connection. Its four-byte frame carries a flag (request or reply) and a 16-bit sequence number; the Mac measures RTT from a monotonic clock when the reply returns.
  Jitter is the mean absolute difference between consecutive RTTs in the rolling window. Heartbeat loss is missed replies / (replies + misses) in that window; it is **not** a claim about TCP packet loss, which TCP handles itself. Connection quality (Excellent, Good, Fair, Poor, Unstable, Disconnected) uses latency, jitter and heartbeat loss with a three-second hysteresis window to avoid flicker.
 
-Settings: **Enable Network Diagnostics**, **Heartbeat Interval** (0.25–2 s, default 1 s), **High Latency Threshold** (20–1000 ms, default 150 ms), **Packet Loss Warning Threshold** (1–50%, default 10%), **Enable Diagnostic Logging** and **Graph History Duration** (30–300 s, default 60 s). All persist in `UserDefaults`. When diagnostics is disabled, the existing one-second keepalive continues so the server does not drop an idle connection.
+Settings: **Network diagnostics**, **Heartbeat interval** (0.25–2 s, default 1 s), **High latency** (20–1000 ms, default 150 ms), **Loss warning** (1–50%, default 10%), **Diagnostic log** and **Graph history** (30–300 s, default 60 s). All persist in `UserDefaults`. When diagnostics is disabled, the existing one-second keepalive continues so the server does not drop an idle connection.
 
 ## Clipboard sync
 
@@ -131,7 +132,7 @@ Copy on one computer, paste on the other - both directions, no extra step. It ne
 
 | | Mac | Windows |
 |---|---|---|
-| Switch | *Clipboard* section (and the menu bar item) | *Settings -> Connection -> Sync the clipboard with the Mac* (and the tray menu) |
+| Switch | *Clipboard* page (and the menu bar item) | *Settings -> Connection -> Sync the clipboard with the Mac* (and the tray menu) |
 | Text | any plain text (`public.utf8-plain-text`) | `CF_UNICODETEXT`; line ends are converted (LF on the Mac, CRLF on Windows) |
 | Images | PNG, or TIFF converted to PNG; written as PNG + TIFF | the registered `PNG` format, or any bitmap (`CF_DIB`/`CF_BITMAP`) converted to PNG with WIC; written as `PNG` + `CF_DIB` |
 | Not synced | files (Finder copies), anything marked `org.nspasteboard.ConcealedType` / `TransientType` / `AutoGeneratedType` (password managers) | files (`CF_HDROP`), anything marked `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, or `CanIncludeInClipboardHistory = 0` |
@@ -144,7 +145,7 @@ How it works:
 - Size limit: 20 MB per item; larger items are skipped with a log line. When the text and an image are both on the clipboard (e.g. copied spreadsheet cells), the text wins.
 - Large images are sent over the same connection as the input events, so key presses typed during a multi-megabyte transfer arrive after it (a few hundred ms on a normal Wi-Fi).
 
-With an older `MacKeyBridge.exe` (protocol 2) the Mac app connects with protocol 2 automatically: keyboard and trackpad work, the clipboard section says *Update MacKeyBridge.exe*. An older Mac app still connects to the new `MacKeyBridge.exe` the same way.
+With an older `MacKeyBridge.exe` (protocol 2) the Mac app connects with protocol 2 automatically: keyboard and trackpad work, the Clipboard page says *Update the Windows app*. An older Mac app still connects to the new `MacKeyBridge.exe` the same way.
 
 ## Virtual display (experimental)
 
@@ -162,7 +163,7 @@ Setup on the PC, once:
 3. In a command prompt **as administrator** run `MacKeyBridgeDisplayHelper.exe --install`. It copies itself to `Program Files\MacKeyBridge` and starts. `--uninstall` removes the service.
 4. Tick *Settings -> Display -> Let the Mac show an extra Windows monitor*.
 
-Then switch on **Displays** on the Mac. Resolution, refresh rate and quality (4 / 8 / 16 Mbit/s) are chosen there. `Esc` or closing the window ends the stream and removes the monitor; while forwarding is on, `Esc` goes to the PC, so press the hotkey first. If the macOS firewall is on, allow incoming connections for MacKeyBridge: the video arrives over UDP.
+Then switch on **Display** on the Mac. Resolution, refresh rate and quality (4 / 8 / 16 Mbit/s) are chosen there. `Esc` or closing the window ends the stream and removes the monitor; while forwarding is on, `Esc` goes to the PC, so press the hotkey first. If the macOS firewall is on, allow incoming connections for MacKeyBridge: the video arrives over UDP.
 
 How it works: the monitor is copied with GDI, encoded as H.264 by the graphics card (or by Microsoft's software encoder if that fails) and sent as UDP datagrams on a separate socket, so video never delays key presses. After a lost packet the Mac skips frames until the keyframe it asked for arrives.
 
@@ -396,10 +397,10 @@ It checks the swipe recognizer (both directions, vertical scroll, small movement
 | IP starts with `26.` or `25.` | That is a VPN address (Radmin VPN / Hamachi). Use the `192.168.x.x` / `10.x.x.x` address of your home network. |
 | `Wrong secret` | Copy the secret from the Windows settings window. |
 | `Version mismatch` | The Mac app speaks protocol 5 and falls back to 2 by itself; this message means the two are further apart. Update both `MacKeyBridge.cpp` (rebuild the exe) and the Mac app. |
-| Clipboard section says *Update MacKeyBridge.exe* | The PC runs an older exe (protocol 2): rebuild it from this `MacKeyBridge.cpp`. |
-| Displays tab: *helper is not running* / *driver is not installed* | Do the setup in [Virtual display](#virtual-display-experimental). |
-| Displays tab: *Streaming*, but the window says *Waiting for video…* | The UDP video does not arrive: allow incoming connections for MacKeyBridge in the macOS firewall, and check that no VPN is between the computers. |
-| Clipboard section says *Off in the Windows settings* | Tick *Sync the clipboard with the Mac* in the Windows settings (Connection tab) or in the tray menu. |
+| Clipboard page says *Update the Windows app* | The PC runs an older exe (protocol 2): rebuild it from this `MacKeyBridge.cpp`. |
+| Display page: *helper is not running* / *driver is not installed* | Do the setup in [Virtual display](#virtual-display-experimental). |
+| Display page: *Streaming*, but the window says *Waiting for video…* | The UDP video does not arrive: allow incoming connections for MacKeyBridge in the macOS firewall, and check that no VPN is between the computers. |
+| Clipboard page says *Off in the Windows settings* | Tick *Sync the clipboard with the Mac* in the Windows settings (Connection tab) or in the tray menu. |
 | Copied text does not arrive | The log on both sides says why (marked private by a password manager, files, over 20 MB). Images need *Include images* on the Mac. |
 | *Start forwarding* is disabled / the window says a permission is missing | Grant **both** Accessibility and Input Monitoring (see [Permissions](#permissions-macos)). It activates by itself; if not, restart the app. After a rebuild, remove and re-add the entries or use `tccutil reset` (see above). |
 | The log says `Forwarding not started: ... permission missing` | Same as above: the missing permission is named in the message. |
