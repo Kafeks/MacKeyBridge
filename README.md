@@ -148,7 +148,7 @@ With an older `MacKeyBridge.exe` (protocol 2) the Mac app connects with protocol
 
 ## Virtual display (experimental)
 
-Windows gets an extra monitor and the Mac shows it in a window (full screen by default). Move Windows windows onto it as onto any second monitor. **The Windows side has not been tested on a real PC yet.**
+Windows gets an extra monitor and the Mac shows it in a window (full screen by default). Move Windows windows onto it as onto any second monitor.
 
 Setup on the PC, once:
 
