@@ -97,7 +97,7 @@ Tap **Fn** to switch the Windows layout. Trackpad: move = pointer, tap or click 
 
 ## The Mac window
 
-The window is written in SwiftUI (macOS 12+), supports the built-in themes and Liquid Glass toggle, and stays in the menu bar when closed. The main view has tabs: **Connect**, **Keyboard**, **Trackpad**, **Clipboard**, **Displays**, **Look**, **More** and **Diagnostics**. The sections below describe the classic settings layout; the same controls live in those tabs. From top to bottom:
+The window is written in SwiftUI (macOS 12+), has 12 built-in themes (each in a light and a dark version), an optional custom accent colour and a Liquid Glass toggle, and stays in the menu bar when closed. The main view has tabs: **Connect**, **Keyboard**, **Trackpad**, **Clipboard**, **Displays**, **Look**, **More** and **Diagnostics**. The sections below describe the classic settings layout; the same controls live in those tabs. From top to bottom:
 
 | Section | What it shows / does |
 |---|---|

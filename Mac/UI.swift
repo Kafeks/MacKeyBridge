@@ -98,10 +98,10 @@ final class AppModel: ObservableObject {
         }
     }
 
-    var palette: ThemePalette { theme.palette(for: resolvedAppearance) }
-
-    var effectiveAccent: Color {
-        useCustomAccent ? Color(hex: customAccent) : palette.defaultAccent
+    /// The colours of the selected theme, with the custom accent if there is one.
+    var palette: ThemePalette {
+        let p = theme.palette(for: resolvedAppearance)
+        return useCustomAccent ? p.with(accent: Color(hex: customAccent)) : p
     }
 
     // Trackpad
@@ -350,7 +350,7 @@ final class AppModel: ObservableObject {
     }
 
     var statusColor: Color {
-        if forwarding { return .accentColor }
+        if forwarding { return palette.accent }
         switch link {
         case .idle: return inputError == nil ? .secondary : .red
         case .connecting: return .orange
@@ -416,15 +416,61 @@ struct ThemePalette {
     let secondaryText: Color
     let defaultAccent: Color
     let material: NSVisualEffectView.Material
+    /// How much of `background` is laid over the Liquid Glass blur, so that the theme colour stays visible.
+    let veil: Double
+    /// The colour the views use: the theme's own accent, or the custom one. `Color.accentColor` is not an option:
+    /// macOS replaces it with the accent from System Settings unless that is set to "Multicolour".
+    var accent: Color
+
+    /// Text and symbols on a surface filled with `accent`.
+    var onAccent: Color { readableText(on: accent) }
+
+    func with(accent: Color) -> ThemePalette {
+        var p = self
+        p.accent = accent
+        return p
+    }
+
+    /// Colour pairs below the WCAG AA contrast of 4.5:1 (covered by --selftest).
+    func unreadablePairs() -> [String] {
+        let panel = self.panel.flattened(on: background)
+        let pairs = [("text", text, panel),
+                     ("secondary text", secondaryText.flattened(on: panel), panel),
+                     ("tab", secondaryText.flattened(on: background), background),
+                     ("selected tab", accent, accent.opacity(0.16).flattened(on: background)),
+                     ("accent", accent, panel),
+                     ("button", onAccent, accent)]
+        return pairs.filter { contrastRatio($0.1, $0.2) < 4.5 }
+            .map { "\($0.0) " + String(format: "%.2f", contrastRatio($0.1, $0.2)) }
+    }
+}
+
+/// WCAG contrast ratio of two opaque colours, 1 (equal) to 21 (black on white).
+func contrastRatio(_ a: Color, _ b: Color) -> Double {
+    func luminance(_ c: Color) -> Double {
+        guard let n = NSColor(c).usingColorSpace(.sRGB) else { return 0 }
+        func linear(_ v: CGFloat) -> Double {
+            let v = Double(v)
+            return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(n.redComponent) + 0.7152 * linear(n.greenComponent) + 0.0722 * linear(n.blueComponent)
+    }
+    let x = luminance(a), y = luminance(b)
+    return (max(x, y) + 0.05) / (min(x, y) + 0.05)
+}
+
+/// White where it is readable (4:1 keeps it on the standard macOS blue), otherwise near-black.
+func readableText(on fill: Color) -> Color {
+    return contrastRatio(.white, fill) >= 4 ? .white : Color(hex: "#0B0E14")
 }
 
 private func makePalette(background: Color, glow: Color, glowSecondary: Color, panel: Color,
                          panelBorder: Color, inset: Color, text: Color, secondaryText: Color,
-                         defaultAccent: Color, material: NSVisualEffectView.Material) -> ThemePalette {
+                         defaultAccent: Color, material: NSVisualEffectView.Material, veil: Double) -> ThemePalette {
     return ThemePalette(background: background, glow: glow, glowSecondary: glowSecondary,
                         panel: panel, panelBorder: panelBorder, inset: inset, text: text,
                         secondaryText: secondaryText, defaultAccent: defaultAccent,
-                        material: material)
+                        material: material, veil: veil, accent: defaultAccent)
 }
 
 private func darkPalette(_ background: String, _ glow: String, _ glowSecondary: String,
@@ -433,8 +479,7 @@ private func darkPalette(_ background: String, _ glow: String, _ glowSecondary: 
                        glowSecondary: Color(hex: glowSecondary), panel: .white.opacity(0.07),
                        panelBorder: .white.opacity(0.11), inset: .white.opacity(0.05),
                        text: .white, secondaryText: .white.opacity(secondaryAlpha),
-                        defaultAccent: Color(hex: accent), material: .hudWindow)
-
+                       defaultAccent: Color(hex: accent), material: .hudWindow, veil: 0.80)
 }
 
 private func lightPalette(_ background: String, _ glow: String, _ glowSecondary: String,
@@ -443,17 +488,21 @@ private func lightPalette(_ background: String, _ glow: String, _ glowSecondary:
                        glowSecondary: Color(hex: glowSecondary), panel: .white.opacity(0.86),
                        panelBorder: .black.opacity(0.07), inset: .black.opacity(0.045),
                        text: Color(hex: text), secondaryText: Color(hex: secondary),
-                        defaultAccent: Color(hex: accent), material: .underWindowBackground)
-
+                       defaultAccent: Color(hex: accent), material: .underWindowBackground, veil: 0.60)
 }
 
 enum ThemePreset: Int, CaseIterable, Identifiable, Hashable {
+    // The numbers are saved in the preferences, so a new theme gets a new number. The order here is the order on screen.
     case midnight = 0
     case obsidian = 1
     case aurora = 2
     case ocean = 3
     case emerald = 4
     case sunset = 5
+    case sakura = 8
+    case amber = 9
+    case mocha = 10
+    case nordic = 11
     case snow = 6
     case classicMacOS = 7
 
@@ -467,6 +516,10 @@ enum ThemePreset: Int, CaseIterable, Identifiable, Hashable {
         case .ocean: return "Ocean"
         case .emerald: return "Emerald"
         case .sunset: return "Sunset"
+        case .sakura: return "Sakura"
+        case .amber: return "Amber"
+        case .mocha: return "Mocha"
+        case .nordic: return "Nordic"
         case .snow: return "Snow"
         case .classicMacOS: return "Classic macOS"
         }
@@ -480,6 +533,10 @@ enum ThemePreset: Int, CaseIterable, Identifiable, Hashable {
         case .ocean: return "Navy · turquoise"
         case .emerald: return "Forest · mint"
         case .sunset: return "Coral · amber"
+        case .sakura: return "Plum · pink"
+        case .amber: return "Black · gold"
+        case .mocha: return "Espresso · caramel"
+        case .nordic: return "Slate · frost"
         case .snow: return "White · soft gray"
         case .classicMacOS: return "Native system"
         }
@@ -493,6 +550,10 @@ enum ThemePreset: Int, CaseIterable, Identifiable, Hashable {
         case .ocean: return "water.waves"
         case .emerald: return "leaf.fill"
         case .sunset: return "sunrise.fill"
+        case .sakura: return "heart.fill"
+        case .amber: return "flame.fill"
+        case .mocha: return "cup.and.saucer.fill"
+        case .nordic: return "wind.snow"
         case .snow: return "snowflake"
         case .classicMacOS: return "applelogo"
         }
@@ -503,31 +564,47 @@ enum ThemePreset: Int, CaseIterable, Identifiable, Hashable {
         case .midnight:
             return appearance == .dark
                 ? darkPalette("#070A12", "#173A6B", "#0E2440", "#5E9BFF")
-                : lightPalette("#EEF2F8", "#CFDDF3", "#E7EEF9", "#111827", "#5A6474", "#2F6FED")
+                : lightPalette("#EEF2F8", "#CFDDF3", "#E7EEF9", "#111827", "#5A6474", "#1252D1")
         case .obsidian:
             return appearance == .dark
                 ? darkPalette("#111214", "#454A53", "#262A31", "#B8C0CC")
-                : lightPalette("#F2F2F4", "#DCDDE1", "#EAEAEE", "#1D1D1F", "#6E6E73", "#5D6470")
+                : lightPalette("#F2F2F4", "#DCDDE1", "#EAEAEE", "#1D1D1F", "#6E6E73", "#585F6A")
         case .aurora:
             return appearance == .dark
                 ? darkPalette("#090714", "#5B2E8F", "#12617E", "#A78BFA", secondaryAlpha: 0.68)
-                : lightPalette("#F4F1FB", "#DFD2F7", "#D3EDFA", "#241B3A", "#6C6280", "#7C3AED")
+                : lightPalette("#F4F1FB", "#DFD2F7", "#D3EDFA", "#241B3A", "#6C6280", "#6E25EB")
         case .ocean:
             return appearance == .dark
                 ? darkPalette("#04121F", "#0C5F80", "#0A3A50", "#34C6D9")
-                : lightPalette("#EEF8FA", "#C8EBF1", "#DDF3F7", "#0B2A38", "#4E7382", "#0E8FA8")
+                : lightPalette("#EEF8FA", "#C8EBF1", "#DDF3F7", "#0B2A38", "#4E7382", "#0A697B")
         case .emerald:
             return appearance == .dark
                 ? darkPalette("#05140F", "#0F6347", "#0A3A2B", "#34D399")
-                : lightPalette("#EFF8F3", "#CDEEDD", "#E1F4EA", "#0C2A1E", "#527565", "#079455")
+                : lightPalette("#EFF8F3", "#CDEEDD", "#E1F4EA", "#0C2A1E", "#527565", "#056D3F")
         case .sunset:
             return appearance == .dark
                 ? darkPalette("#170C14", "#7E3553", "#8A4A18", "#FB7185", secondaryAlpha: 0.68)
-                : lightPalette("#FDF3EE", "#FADACB", "#EDDAFA", "#3B1D2B", "#8A6474", "#E11D48")
+                : lightPalette("#FDF3EE", "#FADACB", "#EDDAFA", "#3B1D2B", "#8A6474", "#B6173A")
+        case .sakura:
+            return appearance == .dark
+                ? darkPalette("#170915", "#8A2B6B", "#4A2A7A", "#F472B6", secondaryAlpha: 0.68)
+                : lightPalette("#FDF1F7", "#F9CFE4", "#E6DAFA", "#3A1430", "#80566F", "#AD216D")
+        case .amber:
+            return appearance == .dark
+                ? darkPalette("#120D05", "#7A4F0C", "#4A2208", "#F5B83D", secondaryAlpha: 0.66)
+                : lightPalette("#FBF6EA", "#F6DFA8", "#F8E3CF", "#2E2208", "#70603A", "#855609")
+        case .mocha:
+            return appearance == .dark
+                ? darkPalette("#1C1512", "#5F4434", "#3A2B33", "#DDB08A", secondaryAlpha: 0.68)
+                : lightPalette("#F6F0EA", "#E6D2C0", "#EADFD9", "#2F211A", "#705D51", "#84502D")
+        case .nordic:
+            return appearance == .dark
+                ? darkPalette("#242933", "#4C6A8A", "#46606A", "#88C0D0", secondaryAlpha: 0.72)
+                : lightPalette("#ECEFF4", "#CBD9E8", "#D5E6E6", "#2E3440", "#586377", "#375F84")
         case .snow:
             return appearance == .dark
                 ? darkPalette("#1C1E22", "#38414F", "#2B323C", "#64B5FF", secondaryAlpha: 0.70)
-                : lightPalette("#F7F8FA", "#E6EDF7", "#F0F4FA", "#111827", "#5B6472", "#0A84FF")
+                : lightPalette("#F7F8FA", "#E6EDF7", "#F0F4FA", "#111827", "#5B6472", "#005EBE")
         case .classicMacOS:
             let dark = appearance == .dark
             return makePalette(
@@ -539,8 +616,9 @@ enum ThemePreset: Int, CaseIterable, Identifiable, Hashable {
                 inset: Color.primary.opacity(0.045),
                 text: Color(nsColor: .labelColor),
                 secondaryText: Color(nsColor: .secondaryLabelColor),
-                defaultAccent: Color.accentColor,
-                material: dark ? .hudWindow : .underWindowBackground
+                defaultAccent: Color(nsColor: .controlAccentColor),
+                material: dark ? .hudWindow : .underWindowBackground,
+                veil: 0.70
             )
         }
     }
@@ -658,6 +736,17 @@ extension Color {
     }
 }
 
+extension Color {
+    /// The opaque colour that a translucent one gives on top of `base`.
+    func flattened(on base: Color) -> Color {
+        guard let t = NSColor(self).usingColorSpace(.sRGB), let b = NSColor(base).usingColorSpace(.sRGB) else { return self }
+        let a = t.alphaComponent
+        func mix(_ x: CGFloat, _ y: CGFloat) -> Double { Double(x * a + y * (1 - a)) }
+        return Color(.sRGB, red: mix(t.redComponent, b.redComponent), green: mix(t.greenComponent, b.greenComponent),
+                     blue: mix(t.blueComponent, b.blueComponent), opacity: 1)
+    }
+}
+
 extension NSColor {
     func hexString() -> String {
         guard let c = usingColorSpace(.deviceRGB) else { return "#5E9BFF" }
@@ -704,12 +793,14 @@ struct PanelBackground: View {
             if glassEnabled {
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
                     .fill(Color.clear)
-                    .adaptiveGlass(enabled: true, tint: palette.panel.opacity(0.35),
+                    .adaptiveGlass(enabled: true, tint: palette.background.opacity(0.55),
                                    radius: radius, material: .ultraThinMaterial)
+                // The glass itself turns grey: without this the text on it loses contrast.
+                RoundedRectangle(cornerRadius: radius, style: .continuous).fill(palette.background.opacity(0.62))
             }
             RoundedRectangle(cornerRadius: radius, style: .continuous).fill(palette.panel)
             if glassEnabled {
-                LinearGradient(colors: [Color.white.opacity(0.14), Color.white.opacity(0.02)],
+                LinearGradient(colors: [Color.white.opacity(0.10), Color.white.opacity(0.01)],
                                startPoint: .top, endPoint: .bottom)
                     .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
             }
@@ -721,23 +812,37 @@ struct PanelBackground: View {
     }
 }
 
+/// Two soft lights in opposite corners: they give each theme its second colour.
+struct ThemeGlow: View {
+    let palette: ThemePalette
+    let strength: Double
+    let radius: CGFloat
+
+    var body: some View {
+        ZStack {
+            RadialGradient(colors: [palette.glow.opacity(strength), palette.glow.opacity(0)],
+                           center: .topTrailing, startRadius: 0, endRadius: radius)
+            RadialGradient(colors: [palette.glowSecondary.opacity(strength), palette.glowSecondary.opacity(0)],
+                           center: .bottomLeading, startRadius: 0, endRadius: radius)
+        }
+    }
+}
+
 struct AppBackground: View {
     @Environment(\.themePalette) private var palette
     @Environment(\.liquidGlassEnabled) private var glassEnabled
 
     var body: some View {
         ZStack {
-            palette.background.ignoresSafeArea()
-            RadialGradient(colors: [palette.glow.opacity(0.36), palette.glowSecondary.opacity(0.20), Color.clear],
-                           center: .topTrailing, startRadius: 30, endRadius: 520)
-                .ignoresSafeArea()
             if glassEnabled {
-                GlassMaterial(material: palette.material, radius: 0, behindWindow: true).ignoresSafeArea()
-                RadialGradient(colors: [palette.glow.opacity(0.22), palette.glowSecondary.opacity(0.12), Color.clear],
-                               center: .topTrailing, startRadius: 30, endRadius: 520)
-                    .ignoresSafeArea()
+                GlassMaterial(material: palette.material, radius: 0, behindWindow: true)
+                palette.background.opacity(palette.veil)
+            } else {
+                palette.background
             }
+            ThemeGlow(palette: palette, strength: 0.62, radius: 620)
         }
+        .ignoresSafeArea()
         .allowsHitTesting(false)
     }
 }
@@ -815,7 +920,7 @@ struct MainView: View {
         .background(AppBackground())
         .environment(\.themePalette, model.palette)
         .environment(\.liquidGlassEnabled, model.liquidGlassEnabled)
-        .accentColor(model.effectiveAccent)
+        .tint(model.palette.accent)
         .foregroundColor(model.palette.text)
         .preferredColorScheme(model.appearance == .light ? .light : model.appearance == .dark ? .dark : nil)
         .animation(.easeInOut(duration: 0.28), value: model.theme)
@@ -830,6 +935,7 @@ struct MainView: View {
 /// The one screen every user sees first: status, connect and the main action - no scrolling needed.
 struct HeroBar: View {
     @ObservedObject var model: AppModel
+    @Environment(\.themePalette) private var palette
 
     var body: some View {
         VStack(spacing: 12) {
@@ -862,7 +968,8 @@ struct HeroBar: View {
                     Label(model.forwarding ? "Stop" : "Start Forwarding",
                           systemImage: model.forwarding ? "stop.fill" : "play.fill")
                 }
-                .buttonStyle(ProminentButtonStyle(tint: model.forwarding ? .red : .accentColor))
+                .buttonStyle(ProminentButtonStyle(tint: model.forwarding ? .red : palette.accent,
+                                                  foreground: model.forwarding ? .white : palette.onAccent))
                 .disabled(!model.canForward)
                 .frame(width: 168)
                 .help("Same as the emergency hotkey \(model.hotkey.display)")
@@ -885,11 +992,11 @@ struct DevicePill: View {
             Image(systemName: symbol).font(.system(size: 15, weight: .semibold))
             Text(title).font(.subheadline.weight(.medium)).lineLimit(1)
         }
-        .foregroundStyle(active ? Color.accentColor : palette.secondaryText)
+        .foregroundStyle(active ? palette.accent : palette.secondaryText)
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .background(Capsule().fill(active ? Color.accentColor.opacity(0.12) : palette.inset))
-        .adaptiveGlass(enabled: glassEnabled, tint: active ? Color.accentColor.opacity(0.14) : .clear,
+        .background(Capsule().fill(active ? palette.accent.opacity(0.12) : palette.inset))
+        .adaptiveGlass(enabled: glassEnabled, tint: active ? palette.accent.opacity(0.14) : .clear,
                        radius: 999, material: .thinMaterial)
     }
 }
@@ -913,12 +1020,12 @@ struct TabStrip: View {
                     .padding(.vertical, 7)
                     .background(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(selection == tab.rawValue ? Color.accentColor.opacity(0.16) : Color.clear)
+                            .fill(selection == tab.rawValue ? palette.accent.opacity(0.16) : Color.clear)
                     )
                     .adaptiveGlass(enabled: glassEnabled && selection == tab.rawValue,
-                                   tint: Color.accentColor.opacity(0.16),
+                                   tint: palette.accent.opacity(0.16),
                                    radius: 10, material: .thinMaterial)
-                    .foregroundStyle(selection == tab.rawValue ? Color.accentColor : palette.secondaryText)
+                    .foregroundStyle(selection == tab.rawValue ? palette.accent : palette.secondaryText)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -934,14 +1041,16 @@ struct Card<Accessory: View, Content: View>: View {
     let title: String
     let symbol: String
     let tint: Color
+    let symbolColor: Color
     let accessory: Accessory
     let content: Content
 
-    init(_ title: String, symbol: String, tint: Color,
+    init(_ title: String, symbol: String, tint: Color, symbolColor: Color = .white,
          @ViewBuilder accessory: () -> Accessory, @ViewBuilder content: () -> Content) {
         self.title = title
         self.symbol = symbol
         self.tint = tint
+        self.symbolColor = symbolColor
         self.accessory = accessory()
         self.content = content()
     }
@@ -949,7 +1058,7 @@ struct Card<Accessory: View, Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                IconBadge(symbol: symbol, tint: tint)
+                IconBadge(symbol: symbol, tint: tint, foreground: symbolColor)
                 Text(title).font(.headline)
                 Spacer(minLength: 8)
                 accessory
@@ -963,8 +1072,8 @@ struct Card<Accessory: View, Content: View>: View {
 }
 
 extension Card where Accessory == EmptyView {
-    init(_ title: String, symbol: String, tint: Color, @ViewBuilder content: () -> Content) {
-        self.init(title, symbol: symbol, tint: tint, accessory: { EmptyView() }, content: content)
+    init(_ title: String, symbol: String, tint: Color, symbolColor: Color = .white, @ViewBuilder content: () -> Content) {
+        self.init(title, symbol: symbol, tint: tint, symbolColor: symbolColor, accessory: { EmptyView() }, content: content)
     }
 }
 
@@ -978,12 +1087,13 @@ struct CardBackground: View {
 struct IconBadge: View {
     let symbol: String
     let tint: Color
+    var foreground: Color = .white
 
     var body: some View {
         RoundedRectangle(cornerRadius: 6, style: .continuous)
             .fill(tint.softGradient())
             .frame(width: 24, height: 24)
-            .overlay(Image(systemName: symbol).font(.system(size: 12, weight: .semibold)).foregroundColor(.white))
+            .overlay(Image(systemName: symbol).font(.system(size: 12, weight: .semibold)).foregroundColor(foreground))
     }
 }
 
@@ -1096,28 +1206,30 @@ struct PulsingDot: View {
 /// Full-width filled button; looks the same on macOS 12-15 (the stock bordered style does not stretch on 12).
 struct ProminentButtonStyle: ButtonStyle {
     var tint: Color
+    var foreground: Color = .white
 
     func makeBody(configuration: ButtonStyleConfiguration) -> some View {
-        ProminentButton(configuration: configuration, tint: tint)
+        ProminentButton(configuration: configuration, tint: tint, foreground: foreground)
     }
 
     private struct ProminentButton: View {
         let configuration: ButtonStyleConfiguration
         let tint: Color
+        let foreground: Color
         @Environment(\.isEnabled) private var isEnabled
         @Environment(\.liquidGlassEnabled) private var glassEnabled
 
         var body: some View {
             configuration.label
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(.white.opacity(isEnabled ? 1 : 0.85))
+                .foregroundColor(isEnabled ? foreground : .white.opacity(0.85))
                 .frame(maxWidth: .infinity, minHeight: 38)
                 .background(
                     ZStack {
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
                             .fill(isEnabled ? tint : Color.gray.opacity(0.45))
                         if glassEnabled && isEnabled {
-                            LinearGradient(colors: [Color.white.opacity(0.26), Color.white.opacity(0.02)],
+                            LinearGradient(colors: [Color.white.opacity(0.14), Color.white.opacity(0.0)],
                                            startPoint: .top, endPoint: .bottom)
                                 .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                         }
@@ -1141,6 +1253,7 @@ struct ProminentButtonStyle: ButtonStyle {
 
 struct BridgeHeader: View {
     @ObservedObject var model: AppModel
+    @Environment(\.themePalette) private var palette
 
     /// The Mac's name from System Settings -> Sharing (Host.current() can block on DNS, this does not).
     private static let macName: String = (SCDynamicStoreCopyComputerName(nil, nil) as String?) ?? "This Mac"
@@ -1184,7 +1297,8 @@ struct BridgeHeader: View {
                     Label(model.forwarding ? "Stop Forwarding" : "Start Forwarding",
                           systemImage: model.forwarding ? "stop.fill" : "play.fill")
                 }
-                .buttonStyle(ProminentButtonStyle(tint: model.forwarding ? .red : .accentColor))
+                .buttonStyle(ProminentButtonStyle(tint: model.forwarding ? .red : palette.accent,
+                                                  foreground: model.forwarding ? .white : palette.onAccent))
                 .disabled(!model.canForward)
                 .help("Same as the emergency hotkey \(model.hotkey.display)")
 
@@ -1242,12 +1356,12 @@ struct DeviceTile: View {
     var body: some View {
         VStack(spacing: 6) {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(lit ? Color.accentColor.opacity(0.14) : palette.inset)
+                .fill(lit ? palette.accent.opacity(0.14) : palette.inset)
                 .frame(width: 68, height: 68)
                 .overlay(
                     Image(systemName: symbol)
                         .font(.system(size: 30, weight: .regular))
-                        .foregroundColor(lit ? .accentColor : palette.secondaryText)
+                        .foregroundColor(lit ? palette.accent : palette.secondaryText)
                 )
             Text(title).font(.subheadline.weight(.semibold))
             Text(subtitle)
@@ -1279,7 +1393,7 @@ struct LinkTrack: View {
     @Environment(\.themePalette) private var palette
 
     private var color: Color {
-        if forwarding { return .accentColor }
+        if forwarding { return palette.accent }
         switch state {
         case .idle: return .secondary
         case .connecting: return .orange
@@ -1339,12 +1453,12 @@ struct ActivityLight: View {
     var body: some View {
         HStack(spacing: 9) {
             Circle()
-                .fill(active ? Color.accentColor : palette.inset)
+                .fill(active ? palette.accent : palette.inset)
                 .frame(width: 30, height: 30)
                 .overlay(Image(systemName: symbol)
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(active ? .white : (available ? .accentColor : palette.secondaryText)))
-                .shadow(color: active ? Color.accentColor.opacity(0.45) : .clear, radius: active ? 5 : 0)
+                    .foregroundColor(active ? palette.onAccent : (available ? palette.accent : palette.secondaryText)))
+                .shadow(color: active ? palette.accent.opacity(0.45) : .clear, radius: active ? 5 : 0)
                 .scaleEffect(active ? 1.08 : 1)
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).font(.caption.weight(.semibold))
@@ -1370,7 +1484,7 @@ struct AppearanceCard: View {
     private let accentPresets = ["#5E9BFF", "#A78BFA", "#34C6D9", "#34D399", "#FB7185", "#F59E0B"]
 
     var body: some View {
-        Card("Appearance", symbol: "paintbrush.fill", tint: palette.defaultAccent) {
+        Card("Appearance", symbol: "paintbrush.fill", tint: palette.accent, symbolColor: palette.onAccent) {
             VStack(alignment: .leading, spacing: 16) {
                 ThemePreview(model: model)
 
@@ -1403,10 +1517,10 @@ struct AppearanceCard: View {
                     sectionTitle("Material")
                     Toggle(isOn: $model.liquidGlassEnabled) {
                         HStack(spacing: 9) {
-                            Image(systemName: "sparkles").foregroundStyle(Color.accentColor)
+                            Image(systemName: "sparkles").foregroundStyle(palette.accent)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Liquid Glass")
-                                Text("Frosted panels over the theme colour")
+                                Text("Blurs what is behind the window, tinted with the theme")
                                     .font(.caption)
                                     .foregroundStyle(palette.secondaryText)
                             }
@@ -1460,15 +1574,14 @@ struct ThemePreview: View {
                 Text("Live preview").font(.caption.weight(.semibold)).foregroundStyle(palette.secondaryText)
                 Spacer()
                 if glassEnabled {
-                    Image(systemName: "sparkles").font(.caption).foregroundStyle(Color.accentColor)
+                    Image(systemName: "sparkles").font(.caption).foregroundStyle(palette.accent)
                 }
-                Text(model.theme.title).font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor)
+                Text(model.theme.title).font(.caption.weight(.semibold)).foregroundStyle(palette.accent)
             }
 
             ZStack {
                 RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.background)
-                RadialGradient(colors: [palette.glow.opacity(0.40), Color.clear],
-                               center: .topTrailing, startRadius: 4, endRadius: 150)
+                ThemeGlow(palette: palette, strength: 0.70, radius: 260)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 if glassEnabled {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1479,12 +1592,12 @@ struct ThemePreview: View {
 
                 VStack(spacing: 10) {
                     HStack(spacing: 7) {
-                        Circle().fill(Color.accentColor).frame(width: 7, height: 7)
+                        Circle().fill(palette.accent).frame(width: 7, height: 7)
                         RoundedRectangle(cornerRadius: 3, style: .continuous)
                             .fill(palette.secondaryText.opacity(0.45))
                             .frame(width: 74, height: 6)
                         Spacer()
-                        Capsule().fill(Color.accentColor.opacity(0.16)).frame(width: 48, height: 15)
+                        Capsule().fill(palette.accent.opacity(0.16)).frame(width: 48, height: 15)
                     }
                     HStack(spacing: 9) {
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -1493,9 +1606,9 @@ struct ThemePreview: View {
                             .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
                                 .strokeBorder(palette.panelBorder, lineWidth: 1))
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(Color.accentColor)
+                            .fill(palette.accent)
                             .frame(width: 82, height: 42)
-                            .overlay(Text("Connect").font(.caption.weight(.semibold)).foregroundColor(.white))
+                            .overlay(Text("Connect").font(.caption.weight(.semibold)).foregroundColor(palette.onAccent))
                     }
                 }
                 .padding(14)
@@ -1520,8 +1633,7 @@ struct ThemeTile: View {
             VStack(spacing: 6) {
                 ZStack(alignment: .topLeading) {
                     RoundedRectangle(cornerRadius: 9, style: .continuous).fill(previewPalette.background)
-                    RadialGradient(colors: [previewPalette.glow.opacity(0.55), Color.clear],
-                                   center: .topTrailing, startRadius: 2, endRadius: 48)
+                    ThemeGlow(palette: previewPalette, strength: 0.80, radius: 90)
                         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     VStack(alignment: .leading, spacing: 5) {
                         RoundedRectangle(cornerRadius: 4, style: .continuous)
@@ -1539,9 +1651,9 @@ struct ThemeTile: View {
                 .adaptiveGlass(enabled: glassEnabled && selected,
                                tint: previewPalette.panel.opacity(0.22), radius: 9, material: .thinMaterial)
                 .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(selected ? Color.accentColor : palette.panelBorder, lineWidth: selected ? 2 : 1))
+                    .strokeBorder(selected ? palette.accent : palette.panelBorder, lineWidth: selected ? 2 : 1))
                 Text(preset.title).font(.caption.weight(.medium))
-                    .foregroundStyle(selected ? Color.accentColor : palette.secondaryText)
+                    .foregroundStyle(selected ? palette.accent : palette.secondaryText)
                     .lineLimit(1)
             }
             .contentShape(Rectangle())
@@ -1680,6 +1792,7 @@ struct FieldRow<Field: View>: View {
 
 struct KeyboardCard: View {
     @ObservedObject var model: AppModel
+    @Environment(\.themePalette) private var palette
 
     var body: some View {
         Card("Keyboard", symbol: "keyboard", tint: .indigo) {
@@ -1689,10 +1802,10 @@ struct KeyboardCard: View {
                     if model.recordingHotkey {
                         Text("Press keys…  Esc cancels")
                             .font(.callout.weight(.medium))
-                            .foregroundColor(.accentColor)
+                            .foregroundColor(palette.accent)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
-                            .background(Capsule().strokeBorder(Color.accentColor, lineWidth: 1.5))
+                            .background(Capsule().strokeBorder(palette.accent, lineWidth: 1.5))
                             .transition(.opacity)
                     } else {
                         KeyCaps(hotkey: model.hotkey).transition(.opacity)
@@ -2017,7 +2130,7 @@ struct LastTransferRow: View {
             if let t = transfer {
                 Image(systemName: t.direction == .toWindows ? "arrow.up.right.circle.fill" : "arrow.down.left.circle.fill")
                     .font(.system(size: 20))
-                    .foregroundColor(active ? .accentColor : .secondary)
+                    .foregroundColor(active ? palette.accent : .secondary)
                     .scaleEffect(active ? 1.12 : 1)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(t.summary).font(.callout)
@@ -2489,7 +2602,7 @@ struct LatencyGraph: View {
                 .stroke(Color.orange.opacity(0.35), style: StrokeStyle(lineWidth: 1, lineCap: .butt, dash: [4, 4]))
                 ForEach(graphSegments) { segment in
                     smoothPath(segment.points)
-                        .stroke(segment.high ? Color.orange : Color.accentColor,
+                        .stroke(segment.high ? Color.orange : palette.accent,
                                 style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
                 }
                 ForEach(graphSegments.flatMap { $0.points.filter { $0.high } }) { point in

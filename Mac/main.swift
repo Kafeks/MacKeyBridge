@@ -1998,6 +1998,14 @@ func runSelfTests() -> Int32 {
     let hostWhole = (try? fp.feed(hostFrame)) ?? []
     check("host info frame round-trips", hostWhole == [.hostInfo("DESKTOP-TEST")])
 
+    // 15b: every theme stays readable (Classic macOS uses the system colours).
+    for preset in ThemePreset.allCases where preset != .classicMacOS {
+        for (mode, appearance) in [("dark", ThemeAppearance.dark), ("light", .light)] {
+            let bad = preset.palette(for: appearance).unreadablePairs()
+            check("theme \(preset.title) (\(mode)) is readable" + (bad.isEmpty ? "" : ": " + bad.joined(separator: ", ")), bad.isEmpty)
+        }
+    }
+
     // 16: virtual display (protocol 5).
     let dispToken = Data([1, 2, 3, 4, 5, 6, 7, 8])
     check("DISP_START layout", displayStartPacket(width: 1920, height: 1080, fps: 60, quality: 2, udpPort: 0x1234, token: dispToken)
