@@ -104,7 +104,7 @@ final class ClipboardSync {
                 onUpdate?()
             case .clipboard(let kind, let data):
                 apply(kind: kind, data: data)
-            case .ping(_, _), .hostInfo(_), .displayStatus(_), .displayStats(_):
+            case .ping(_, _), .hostInfo(_), .displayStatus(_), .displayStats(_), .audioStatus(_):
                 break
             }
         }

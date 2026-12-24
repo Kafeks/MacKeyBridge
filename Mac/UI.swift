@@ -166,6 +166,21 @@ final class AppModel: ObservableObject {
     @Published private(set) var displayStats = DisplayStats()
     @Published private(set) var displayViewerStats = DisplayViewerStats()
 
+    // Sound
+    @Published var audioDirection = prefs.audioDirection {
+        didSet {
+            guard audioDirection != oldValue else { return }
+            prefs.audioDirection = audioDirection
+            if audioDirection != .off { prefs.audioLastDirection = audioDirection }
+            gApp?.restartAudio()
+        }
+    }
+    @Published var audioMuteSource = prefs.audioMuteSource {
+        didSet { prefs.audioMuteSource = audioMuteSource; gApp?.restartAudio() }
+    }
+    @Published private(set) var audioStatus = AudioStatus()
+    @Published private(set) var audioStats = AudioBridgeStats()
+
     // Permissions
     @Published private(set) var axGranted = false
     @Published private(set) var imGranted = false
@@ -251,6 +266,8 @@ final class AppModel: ObservableObject {
     func updateDisplay(viewer: DisplayViewerStats) {
         displayViewerStats = viewer
     }
+    func updateAudio(status: AudioStatus) { update(\.audioStatus, status) }
+    func updateAudio(stats: AudioBridgeStats) { update(\.audioStats, stats) }
 
     private func tickActivity() {
         let now = ProcessInfo.processInfo.systemUptime
@@ -333,6 +350,7 @@ final class AppModel: ObservableObject {
     func resetHotkey() { gApp.resetHotkey() }
     func openAccessibility() { gApp.openPane("Privacy_Accessibility") }
     func openInputMonitoring() { gApp.openPane("Privacy_ListenEvent") }
+    func openAudioRecording() { gApp.openPane("Privacy_AudioCapture") }
     func openLocalNetwork() { gApp.openPane("Privacy_LocalNetwork") }
 
     // MARK: derived state for the views
@@ -610,7 +628,7 @@ enum ThemePreset: Int, CaseIterable, Identifiable, Hashable {
 
 enum MainTab: Int, CaseIterable, Identifiable {
     // The numbers are saved in the preferences, so a new tab gets a new number. `Sidebar` decides the order on screen.
-    case connect = 0, keyboard = 1, trackpad = 2, clipboard = 3, displays = 7, appearance = 4, more = 5, diagnostics = 6
+    case connect = 0, keyboard = 1, trackpad = 2, clipboard = 3, displays = 7, sound = 8, appearance = 4, more = 5, diagnostics = 6
     var id: Int { rawValue }
     var title: String {
         switch self {
@@ -619,6 +637,7 @@ enum MainTab: Int, CaseIterable, Identifiable {
         case .trackpad: return "Trackpad"
         case .clipboard: return "Clipboard"
         case .displays: return "Display"
+        case .sound: return "Sound"
         case .appearance: return "Appearance"
         case .more: return "Permissions"
         case .diagnostics: return "Network"
@@ -631,6 +650,7 @@ enum MainTab: Int, CaseIterable, Identifiable {
         case .trackpad: return "hand.point.up.left.fill"
         case .clipboard: return "doc.on.clipboard.fill"
         case .displays: return "display"
+        case .sound: return "speaker.wave.2.fill"
         case .appearance: return "paintbrush.fill"
         case .more: return "lock.shield.fill"
         case .diagnostics: return "waveform.path.ecg"
@@ -824,6 +844,7 @@ struct MainView: View {
         case .trackpad: TrackpadPage(model: model)
         case .clipboard: ClipboardPage(model: model)
         case .displays: DisplayPage(model: model)
+        case .sound: SoundPage(model: model)
         case .appearance: AppearancePage(model: model)
         case .diagnostics: NetworkPage(model: model)
         case .more: PermissionsPage(model: model)
@@ -841,7 +862,7 @@ struct Sidebar: View {
     private static let groups: [(title: String?, tabs: [MainTab])] = [
         (nil, [.connect]),
         ("Control", [.keyboard, .trackpad]),
-        ("Share", [.clipboard, .displays]),
+        ("Share", [.clipboard, .displays, .sound]),
         ("App", [.appearance, .diagnostics, .more]),
     ]
 
@@ -1603,7 +1624,17 @@ struct QuickTiles: View {
                       detail: model.clipDetail) { model.clipboardSync.toggle() }
             QuickTile(symbol: "display", title: "Display", on: model.displayEnabled,
                       active: model.displayStatus.state == .streaming, detail: displayDetail) { model.displayEnabled.toggle() }
+            QuickTile(symbol: "speaker.wave.2.fill", title: "Sound", on: model.audioDirection != .off, active: model.audioStats.sounding,
+                      detail: soundDetail) {
+                model.audioDirection = model.audioDirection == .off ? prefs.audioLastDirection : .off
+            }
         }
+    }
+
+    private var soundDetail: String {
+        if model.audioDirection == .off { return "Off" }
+        if model.audioStatus.state == .error { return "Needs attention" }
+        return model.audioDirection == .fromWindows ? "PC → Mac" : "Mac → PC"
     }
 
     private var displayDetail: String {
@@ -1967,6 +1998,74 @@ struct DisplayPage: View {
             .multilineTextAlignment(.center)
             .modifier(FieldSurface())
             .frame(width: width)
+    }
+}
+
+// MARK: - Sound
+
+struct SoundPage: View {
+    @ObservedObject var model: AppModel
+
+    private var on: Bool { model.audioDirection != .off }
+
+    private var badge: (text: String, color: Color) {
+        guard on else { return ("Off", .gray) }
+        switch model.audioStatus.state {
+        case .off: return ("Not connected", .gray)
+        case .starting: return ("Starting…", .orange)
+        case .error: return ("Error", .red)
+        case .running:
+            if !model.audioStats.pcReachable { return ("No answer from the PC", .orange) }
+            return model.audioStats.sounding ? ("Playing", .green) : ("Ready, no sound right now", .green)
+        }
+    }
+
+    var body: some View {
+        Page("Sound", subtitle: "Hear the PC on this Mac, or this Mac on the PC.") {
+            if on && model.audioStatus.state == .error {
+                Panel { Footnote(text: model.audioStatus.message, symbol: "exclamationmark.triangle.fill", color: .red) }
+            } else if on && model.link != .connected {
+                Panel { Footnote(text: "Starts as soon as the PC is connected.") }
+            }
+
+            Panel("Direction", accessory: { StatusBadge(text: badge.text, color: badge.color) }) {
+                ChoiceBar(options: [(.off, "Off", "speaker.slash.fill"), (.fromWindows, "PC → Mac", "laptopcomputer"),
+                                    (.toWindows, "Mac → PC", "desktopcomputer")], selection: $model.audioDirection)
+                SwitchRow(title: "Mute the computer that sends",
+                          detail: "The sound is heard on one computer only. Off = on both, slightly apart.",
+                          isOn: $model.audioMuteSource)
+            }
+
+            if model.audioDirection == .toWindows {
+                Panel {
+                    SettingRow("Permission to record the Mac's sound",
+                               detail: model.audioStats.captured ? "Works: sound of this Mac is being recorded."
+                                   : "macOS asks once. Without it the PC stays silent and no error is shown. Look for “System Audio Recording Only”.") {
+                        Button("Open Settings…", action: model.openAudioRecording).buttonStyle(SoftButtonStyle())
+                    }
+                }
+            }
+
+            Panel("Stream") {
+                HStack(spacing: 10) {
+                    MetricTile(title: "Data", value: "\(model.audioStats.kbps) kbit/s")
+                    if model.audioDirection == .fromWindows {
+                        MetricTile(title: "Buffer", value: "\(model.audioStats.delayMs) ms")
+                        MetricTile(title: "Lost sound", value: "\(model.audioStats.lostMs) ms")
+                    }
+                }
+                if on && model.audioStatus.state == .running && !model.audioStats.pcReachable {
+                    Footnote(text: "Nothing arrives from the PC: allow incoming connections for MacKeyBridge in the macOS firewall, and check that no VPN is between the computers.",
+                             symbol: "exclamationmark.triangle", color: .orange)
+                }
+            }
+
+            Panel {
+                Footnote(text: "While the PC is heard here, the volume keys always control the Mac.", symbol: "speaker.wave.2")
+                Footnote(text: "Uncompressed 48 kHz stereo, about 1.6 Mbit/s, nothing while it is silent. Sound is not encrypted - use a trusted local network.",
+                         symbol: "lock.open")
+            }
+        }
     }
 }
 

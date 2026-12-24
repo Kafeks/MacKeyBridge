@@ -16,11 +16,12 @@ func say(_ s: String) {
     DispatchQueue.main.async { gLogSink?(s) }
 }
 
-// MARK: - Protocol constants (version 5; versions 4 to 2 are still spoken with older Windows apps)
+// MARK: - Protocol constants (version 6; versions 5 to 2 are still spoken with older Windows apps)
 
 let protoVersionV4: UInt8 = 4
 let protoVersionDisplay: UInt8 = 5
-let protoVersion: UInt8 = protoVersionDisplay
+let protoVersionAudio: UInt8 = 6
+let protoVersion: UInt8 = protoVersionAudio
 let protoVersionLegacy: UInt8 = 2
 let pktChallenge: UInt8 = 0x01
 let pktAuth: UInt8 = 0x02
@@ -67,6 +68,28 @@ let pktDispStop: UInt8 = 0x53
 let pktDispStats: UInt8 = 0x54
 let displayTokenLength = 8
 
+// Protocol 6 (sound). The sound itself is UDP, see AudioStream.swift; we open the port, the PC sends first.
+//   Mac -> Win:
+//   0x60 AUDIO_START  [type][direction][flags][udpPort lo][udpPort hi][token 8 bytes]
+//        direction 1 = PC -> Mac, 2 = Mac -> PC; flags bit0 = mute the PC meanwhile
+//   0x61 AUDIO_STOP   [type]
+//   Win -> Mac:
+//   0x62 AUDIO_STATUS [type][state][direction][len][UTF-8 error text]
+//        state: 0=off,1=starting,2=running,3=error
+let pktAudioStart: UInt8 = 0x60
+let pktAudioStop: UInt8 = 0x61
+let pktAudioStatus: UInt8 = 0x62
+let audioFlagMutePC: UInt8 = 0x01
+let audioTokenLength = 8
+
+enum AudioState: UInt8, Equatable { case off = 0, starting = 1, running = 2, error = 3 }
+
+struct AudioStatus: Equatable {
+    var state = AudioState.off
+    var direction = AudioDirection.off
+    var message = ""
+}
+
 enum DisplayStreamState: UInt8, Equatable {
     case off = 0
     case starting = 1
@@ -98,6 +121,7 @@ enum PeerMessage: Equatable {
     case hostInfo(String)
     case displayStatus(DisplayStatus)
     case displayStats(DisplayStats)
+    case audioStatus(AudioStatus)
 }
 
 func clipboardPacket(kind: UInt8, payload: Data) -> [UInt8] {
@@ -125,6 +149,11 @@ func displayStartPacket(width: Int, height: Int, fps: Int, quality: UInt8, udpPo
 
 func displayKeyframePacket() -> [UInt8] { [pktDispKeyframe] }
 func displayStopPacket() -> [UInt8] { [pktDispStop] }
+
+func audioStartPacket(_ direction: AudioDirection, mutePC: Bool, udpPort: UInt16, token: Data) -> [UInt8] {
+    precondition(token.count == audioTokenLength)
+    return [pktAudioStart, UInt8(direction.rawValue), mutePC ? audioFlagMutePC : 0, UInt8(udpPort & 0xFF), UInt8(udpPort >> 8)] + token
+}
 
 /// Splits the byte stream coming from Windows into messages (pure logic - covered by --selftest).
 struct PeerFrameParser {
@@ -197,6 +226,14 @@ struct PeerFrameParser {
                 let rttMs = UInt16(buf[pos + 7]) | UInt16(buf[pos + 8]) << 8
                 out.append(.displayStats(DisplayStats(fps: fps, bitrateKbps: kbps, encodeMs: encMs, droppedFrames: dropped, rttMs: rttMs)))
                 pos += 9
+            } else if type == pktAudioStatus {
+                guard avail >= 4 else { break }
+                let len = Int(buf[pos + 3])
+                guard avail >= 4 + len else { break }
+                let text = String(decoding: buf[(pos + 4)..<(pos + 4 + len)], as: UTF8.self)
+                out.append(.audioStatus(AudioStatus(state: AudioState(rawValue: buf[pos + 1]) ?? .error,
+                                                    direction: AudioDirection(rawValue: Int(buf[pos + 2])) ?? .off, message: text)))
+                pos += 4 + len
             } else {
                 throw Failure.unknownType(type)
             }
@@ -342,6 +379,18 @@ final class Prefs {
     var displayHeight: Int {
         get { let v = d.integer(forKey: "displayHeight"); return v == 0 ? 1080 : v }
         set { d.set(newValue, forKey: "displayHeight") }
+    }
+    var audioDirection: AudioDirection {
+        get { AudioDirection(rawValue: d.integer(forKey: "audioDirection")) ?? .off }
+        set { d.set(newValue.rawValue, forKey: "audioDirection") }
+    }
+    var audioLastDirection: AudioDirection {  // what the tile on the Home page switches on
+        get { AudioDirection(rawValue: d.integer(forKey: "audioLastDirection")) == .toWindows ? .toWindows : .fromWindows }
+        set { d.set(newValue.rawValue, forKey: "audioLastDirection") }
+    }
+    var audioMuteSource: Bool {
+        get { (d.object(forKey: "audioMuteSource") as? Bool) ?? true }
+        set { d.set(newValue, forKey: "audioMuteSource") }
     }
     var diagnosticsEnabled: Bool {
         get { (d.object(forKey: "diagnosticsEnabled") as? Bool) ?? true }
@@ -676,7 +725,7 @@ final class Link {
                             }
                         case .hostInfo(let name):
                             gNetDiag.noteHostname(name)
-                        case .clipboard, .clipboardState, .displayStatus, .displayStats:
+                        case .clipboard, .clipboardState, .displayStatus, .displayStats, .audioStatus:
                             onMessage?(m)
                         }
                     }
@@ -1071,6 +1120,7 @@ final class MouseCapture {
 let gestureEventTypes: [UInt32] = [18, 19, 20, 29, 30, 31, 32, 34]  // rotate, begin/end gesture, gesture, magnify, swipe, smart magnify, pressure
 
 // NX_KEYTYPE_* values we forward as media keys (code = 0x100 + value on the wire).
+let volumeMediaKeys: Set<Int> = [0, 1, 7]
 let forwardedMediaKeys: Set<Int> = [0, 1, 7, 16, 17, 18, 19, 20]  // vol up/down, mute, play, next, prev, ff, rew
 
 // Device-dependent modifier bits inside CGEventFlags (NX_DEVICE*KEYMASK): they tell left from right.
@@ -1097,6 +1147,7 @@ var gLink: Link!
 var gFwd: Forwarder!
 var gClip: ClipboardSync!
 var gDisplay: DisplayViewer!
+var gAudio: AudioBridge!
 var gApp: AppController!
 
 let tapCallback: CGEventTapCallBack = { _, type, event, _ in
@@ -1220,6 +1271,7 @@ final class Forwarder {
     var mouse = MouseOptions()   // main thread only (the main tap runs on the main thread)
     var nav = NavOptions()       // main thread only
     var shortcuts = ShortcutMappingOptions()  // main thread only
+    var volumeKeysStayOnMac = false  // main thread only: the PC's sound is heard here, so its volume is set here
     private let mapper = KeyboardMapper()
     let capture = MouseCapture()
     let panic = PanicTap()
@@ -1716,6 +1768,7 @@ final class Forwarder {
         guard forwardedMediaKeys.contains(keyType) else {
             return Unmanaged.passUnretained(event)  // brightness, keyboard backlight ... stay on the Mac
         }
+        if volumeKeysStayOnMac && volumeMediaKeys.contains(keyType) { return Unmanaged.passUnretained(event) }
         if isDown { sendKey(pktKeyDown, UInt16(0x100 + keyType), repeatFlag: isRepeat) }
         return nil
     }
@@ -2022,6 +2075,20 @@ func runSelfTests() -> Int32 {
         .displayStats(DisplayStats(fps: 59, bitrateKbps: 8000, encodeMs: 4, droppedFrames: 1, rttMs: 0)),
         .displayStatus(DisplayStatus(state: .error, width: 0, height: 0, fps: 0, message: "no driver")),
         .ping(flag: pingFlagReply, sequence: 1)])
+
+    // Sound (protocol 6).
+    check("AUDIO_START layout", audioStartPacket(.toWindows, mutePC: true, udpPort: 0x1234, token: dispToken)
+          == [0x60, 2, 1, 0x34, 0x12, 1, 2, 3, 4, 5, 6, 7, 8])
+    fp = PeerFrameParser()
+    let audioFrames: [UInt8] = [pktAudioStatus, 2, 1, 0, pktAudioStatus, 3, 2, UInt8(errText.count)] + errText + [pktPing, pingFlagReply, 1, 0]
+    var audioOut: [PeerMessage] = []
+    for b in audioFrames { audioOut += (try? fp.feed([b])) ?? [] }
+    check("sound status and error text keep the stream in step", audioOut == [
+        .audioStatus(AudioStatus(state: .running, direction: .fromWindows)),
+        .audioStatus(AudioStatus(state: .error, direction: .toWindows, message: "no driver")),
+        .ping(flag: pingFlagReply, sequence: 1)])
+    runAudioStreamTests(check)
+
     func part(_ id: UInt32, _ i: UInt16, _ n: UInt16, _ bytes: [UInt8]) -> DisplayVideoPacket {
         let p = DisplayVideoPacket(frameId: id, fragmentIndex: i, fragmentCount: n, flags: 1, streamId: 0, timestampUs: 7, payload: Data(bytes))
         return DisplayVideoPacket.decode(p.encode())!
@@ -2204,6 +2271,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             gClip.linkStateChanged(st)
             DispatchQueue.main.async {
                 self?.displayLinkChanged(connected: st == .connected)
+                self?.audioLinkChanged(connected: st == .connected)
                 self?.refreshUI()
             }
         }
@@ -2223,6 +2291,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             case .displayStats(let s):
                 DispatchQueue.main.async { [weak self] in self?.model.updateDisplay(stats: s) }
+            case .audioStatus(let s):
+                DispatchQueue.main.async { [weak self] in self?.audioStatusChanged(s) }
             default: break
             }
         }
@@ -2232,6 +2302,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         gDisplay.onStats = { [weak self] s in self?.model.updateDisplay(viewer: s) }
         gDisplay.onNeedKeyframe = { gLink.enqueue(displayKeyframePacket()) }
         gDisplay.onClosed = { [weak self] in self?.model.displayEnabled = false }
+        gAudio.onStats = { [weak self] s in self?.model.updateAudio(stats: s) }
+        gAudio.onError = { [weak self] m in self?.audioFailed(m) }
         gClip.start()
 
         // Release the mouse whenever the Mac goes away from the user: sleep, screen sleep, fast user switching.
@@ -2261,6 +2333,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         gFwd.stop(reason: "quit")  // gives the Mac cursor back
         carbonHotkey.unregister()
+        gAudio.stop()
         gLink.disconnect()
     }
 
@@ -2361,7 +2434,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.contentMinSize = NSSize(width: 820, height: 560)
+        window.contentMinSize = NSSize(width: 820, height: 594)
         window.contentView = makeMainContentView(model: model)
         window.center()
         window.setFrameAutosaveName("MacKeyBridgeMainWindowSidebar")
@@ -2506,6 +2579,66 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    // MARK: sound
+
+    /// Starts the direction chosen in the window, or stops the sound. Also applies a changed option.
+    func restartAudio() {
+        gAudio.stop()
+        gFwd.volumeKeysStayOnMac = false
+        model.updateAudio(status: AudioStatus())
+        guard gLink.currentState == .connected else { return }
+        let direction = model.audioDirection
+        guard gLink.peerProtocol >= protoVersionAudio else {
+            if direction != .off { audioFailed("Update MacKeyBridge.exe: this version cannot share sound") }
+            return
+        }
+        guard direction != .off else {
+            gLink.enqueue([pktAudioStop])
+            return
+        }
+        let token = Data((0..<audioTokenLength).map { _ in UInt8.random(in: 0...255) })
+        do {
+            let port = try gAudio.start(direction, token: token, muteMac: model.audioMuteSource)
+            model.updateAudio(status: AudioStatus(state: .starting, direction: direction))
+            gFwd.volumeKeysStayOnMac = direction == .fromWindows
+            gLink.enqueue(audioStartPacket(direction, mutePC: direction == .fromWindows && model.audioMuteSource,
+                                           udpPort: port, token: token))
+        } catch {
+            gLink.enqueue([pktAudioStop])
+            audioFailed(error.localizedDescription)
+        }
+    }
+
+    private func audioStatusChanged(_ s: AudioStatus) {
+        // An answer to an earlier request (another direction, or "off" while restarting) says nothing about this one.
+        guard gAudio.direction != .off, s.state != .off, s.direction == gAudio.direction else { return }
+        if s.state == .running { gAudio.pcIsReady() } else { gAudio.pcIsNotReady() }
+        if s.state == .error { say("Sound: \(s.message)") }
+        if s.state == .running { say(s.direction == .fromWindows ? "Sound: the PC is heard on this Mac" : "Sound: this Mac is heard on the PC") }
+        if s.state == .running && model.audioStatus.state == .error && gAudio.recordingFailed { return }  // keep our own error
+        model.updateAudio(status: s)
+    }
+
+    private func audioFailed(_ message: String) {
+        if message.isEmpty {
+            model.updateAudio(status: AudioStatus(state: .running, direction: model.audioDirection))
+            return
+        }
+        guard message != model.audioStatus.message else { return }
+        say("Sound: \(message)")
+        model.updateAudio(status: AudioStatus(state: .error, direction: model.audioDirection, message: message))
+    }
+
+    private func audioLinkChanged(connected: Bool) {
+        if connected {
+            if model.audioDirection != .off { restartAudio() }
+        } else {
+            gAudio.stop()
+            gFwd.volumeKeysStayOnMac = false
+            model.updateAudio(status: AudioStatus())
+        }
+    }
+
     // MARK: permissions
 
     func openPane(_ anchor: String) {
@@ -2571,6 +2704,7 @@ gLink = Link()
 gFwd = Forwarder(link: gLink)
 gClip = ClipboardSync(link: gLink)
 gDisplay = DisplayViewer()
+gAudio = AudioBridge()
 gApp = AppController()
 
 let app = NSApplication.shared

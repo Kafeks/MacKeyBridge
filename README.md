@@ -20,6 +20,7 @@ Mac clipboard            <--------------- clipboard sync (both ways) -----------
 
 - Persistent TCP connection, a few bytes per event, auto-reconnect.
 - **Two-way clipboard sync:** copy text or an image on one computer, paste it on the other. See [Clipboard sync](#clipboard-sync).
+- **Sound in either direction:** hear the PC on the Mac, or the Mac on the PC. See [Sound](#sound).
 - **Native Mac window** (SwiftUI, light and dark mode): live Mac ⇄ Windows connection view, switches for trackpad, clipboard and display that light up while data is sent, settings grouped by topic. See [The Mac window](#the-mac-window).
 - **Mouse forwarding with real capture:** while forwarding is on, the Mac cursor is detached and hidden, clicks and scrolling no longer reach macOS, and everything goes to the PC. See [Mouse forwarding](#mouse-forwarding-how-it-works).
 - **Emergency hotkey** (default `Control+Option+Command+W`, changeable) that works from any app, with three independent detection paths. See [Emergency hotkey](#emergency-hotkey).
@@ -46,13 +47,13 @@ Mac clipboard            <--------------- clipboard sync (both ways) -----------
 Open the **x64 Native Tools Command Prompt for VS 2022** in the `Windows` folder:
 
 ```bat
-cl /std:c++20 /O2 /EHsc /utf-8 MacKeyBridge.cpp Display\Capture.cpp Display\DisplaySession.cpp Display\Encoder.cpp Display\H264.cpp Display\Protocol.cpp Display\VirtualDisplay.cpp
+cl /std:c++20 /O2 /EHsc /utf-8 MacKeyBridge.cpp Audio\AudioSession.cpp Audio\Stream.cpp Display\Capture.cpp Display\DisplaySession.cpp Display\Encoder.cpp Display\H264.cpp Display\Protocol.cpp Display\VirtualDisplay.cpp
 ```
 
 MinGW-w64 alternative:
 
 ```bat
-g++ -std=c++20 -O2 -static -mwindows MacKeyBridge.cpp Display/Capture.cpp Display/DisplaySession.cpp Display/Encoder.cpp Display/H264.cpp Display/Protocol.cpp Display/VirtualDisplay.cpp -o MacKeyBridge.exe -lws2_32 -lbcrypt -lgdi32 -lcomctl32 -lshell32 -ladvapi32 -luser32 -lole32 -loleaut32 -lmfplat -lmfuuid -lstrmiids -lwinmm
+g++ -std=c++20 -O2 -static -mwindows MacKeyBridge.cpp Audio/AudioSession.cpp Audio/Stream.cpp Display/Capture.cpp Display/DisplaySession.cpp Display/Encoder.cpp Display/H264.cpp Display/Protocol.cpp Display/VirtualDisplay.cpp -o MacKeyBridge.exe -lws2_32 -lbcrypt -lgdi32 -lcomctl32 -lshell32 -ladvapi32 -luser32 -lole32 -loleaut32 -lmfplat -lmfuuid -lstrmiids -lwinmm
 ```
 
 Run `MacKeyBridge.exe`. The settings window shows the **port** (47800), the **secret** and a ready-to-copy command for the Mac. A tray icon appears.
@@ -67,7 +68,7 @@ netsh advfirewall firewall add rule name="MacKeyBridge" dir=in action=allow prot
 
 ```bash
 cd Mac
-swiftc -O main.swift Clipboard.swift KeyboardMapping.swift Diagnostics.swift DisplayProtocol.swift DisplayViewer.swift UI.swift -o MacKeyBridge && ./MacKeyBridge
+swiftc -O main.swift Clipboard.swift KeyboardMapping.swift Diagnostics.swift DisplayProtocol.swift DisplayViewer.swift AudioStream.swift AudioBridge.swift UI.swift -o MacKeyBridge && ./MacKeyBridge
 ```
 
 A window opens. In the **Connection** section enter the PC's **IP address** (its IPv4 address in your home network, `ipconfig` on the PC, e.g. `192.168.x.x` - not a VPN address), the **port** (47800) and the **secret** from the Windows settings, then click **Connect**. The settings are remembered.
@@ -101,12 +102,13 @@ The window is written in SwiftUI (macOS 12+) and stays in the menu bar when clos
 
 | Page | What it shows / does |
 |---|---|
-| **Home** | *This Mac* and *Windows PC* with the link between them: grey dashes = not connected, moving orange dots = connecting, solid green = connected, a stream flowing towards the PC = forwarding. The highlighted computer is the one you are controlling. Below: the status or the exact error in words, **Start / Stop Forwarding**, **Connect / Disconnect**, and tiles that switch the trackpad, the clipboard and the display on and off (a green dot = data is being sent right now). |
+| **Home** | *This Mac* and *Windows PC* with the link between them: grey dashes = not connected, moving orange dots = connecting, solid green = connected, a stream flowing towards the PC = forwarding. The highlighted computer is the one you are controlling. Below: the status or the exact error in words, **Start / Stop Forwarding**, **Connect / Disconnect**, and tiles that switch the trackpad, the clipboard, the display and the sound on and off (a green dot = data is being sent right now). |
 | **Home → Connection** | Windows IP, port, secret (with a show/hide eye), connect automatically at launch. Return in a field connects. The fields are locked while connected. |
 | **Keyboard** | The emergency hotkey shown as key caps, **Change…** (record a new one, `Esc` cancels) and **Reset**; the translation of Mac shortcuts; short reminders of the key mapping. |
 | **Trackpad** | Switch to forward the trackpad at all, pointer and scroll speed, invert scrolling, and the swipe navigation options (distance, what a swipe sends, reverse). |
 | **Clipboard** | Switch for clipboard sync, *Include images*, the state of the Windows side (in sync / off there / app too old) and the last transfer with direction, size and time. |
 | **Display** | The [virtual display](#virtual-display-experimental): switch, live numbers of the stream, quality and resolution. |
+| **Sound** | [Sound](#sound): direction (off, PC → Mac, Mac → PC), muting of the computer that sends, live numbers of the stream. |
 | **Appearance** | 12 themes, light / dark / system, *Liquid Glass* (the real one on macOS 26, a blur on older versions; off = solid panels) and an accent colour of your own. |
 | **Network** | See [Network diagnostics](#network-diagnostics). |
 | **Permissions** | Accessibility, Input Monitoring, Local Network with a green / red mark and **Open Settings…**; the activity log with copy and clear buttons. A red dot in the sidebar means that a permission is missing. |
@@ -166,6 +168,28 @@ Setup on the PC, once:
 Then switch on **Display** on the Mac. Resolution, refresh rate and quality (4 / 8 / 16 Mbit/s) are chosen there. `Esc` or closing the window ends the stream and removes the monitor; while forwarding is on, `Esc` goes to the PC, so press the hotkey first. If the macOS firewall is on, allow incoming connections for MacKeyBridge: the video arrives over UDP.
 
 How it works: the monitor is copied with GDI, encoded as H.264 by the graphics card (or by Microsoft's software encoder if that fails) and sent as UDP datagrams on a separate socket, so video never delays key presses. After a lost packet the Mac skips frames until the keyframe it asked for arrives.
+
+## Sound
+
+Hear the PC on the Mac, or the Mac on the PC. Choose the direction on the **Sound** page of the Mac app; the tile on the Home page switches the last one on and off. It needs protocol 6 on both sides and works whether forwarding is on or off.
+
+One direction at a time: with both, each computer would send back what it has just received.
+
+| | PC → Mac | Mac → PC |
+|---|---|---|
+| What is sent | everything the default Windows output plays (WASAPI loopback) | everything the Mac plays (Core Audio process tap) |
+| Needs | nothing | macOS 14.2 or newer, and the permission *System Audio Recording* (macOS asks once) |
+| *Mute the computer that sends* | mutes the Windows output and restores it afterwards; if `MacKeyBridge.exe` is killed meanwhile, the PC stays muted until you unmute it | silences the Mac's output; it comes back by itself, even after a crash |
+
+- Uncompressed 48 kHz 16-bit stereo, about 1.6 Mbit/s, on its own UDP socket, so it neither delays key presses nor waits for a large clipboard image. Nothing but a small sign of life is sent during silence.
+- The receiver keeps 40-200 ms of sound in reserve, starting at 60 ms and adapting to the network, and corrects the difference between the two computers' clocks by playing up to 0.5 % faster or slower.
+- No firewall rule is needed on Windows: the PC sends first, and the Mac answers on the same connection. If the macOS firewall is on, allow incoming connections for MacKeyBridge.
+- While the PC is heard on the Mac, the volume keys control the Mac even when forwarding is on, because the Windows volume does not affect what is sent.
+- Both sides follow a changed default output (headphones plugged in).
+- It can be forbidden on the PC: *Settings -> Sound -> Share sound with the Mac*.
+- Microphones are not shared. Copy-protected sound may arrive as silence.
+
+Use `MacKeyBridge.app` for Mac → PC. For the bare binary macOS checks the permission of the terminal instead, and without it the recording is silent and no error is shown.
 
 ## Mouse forwarding: how it works
 
@@ -260,6 +284,7 @@ Open **System Settings -> Privacy & Security**. The window shows the status and 
 | **Accessibility** | the active event tap that swallows keys, clicks and scrolling | forwarding cannot start |
 | **Input Monitoring** | receiving keystrokes (including the hotkey) in the event tap | forwarding cannot start. On recent macOS versions a tap can be created with Accessibility alone yet may not receive keystrokes, so MacKeyBridge requires both |
 | **Local Network** | connecting to the PC on your LAN | `No route to host` / `Timed out` |
+| **System Audio Recording** | only for [sound](#sound) from the Mac to the PC; macOS asks the first time | the PC stays silent |
 
 No other permissions are needed (no Screen Recording, Full Disk Access, Automation or Camera/Microphone).
 
@@ -363,7 +388,7 @@ Add language IDs (for example `0x0443` Uzbek Latin, `0x0407` German) to cycle th
 ./MacKeyBridge.app/Contents/MacOS/MacKeyBridge --selftest
 ```
 
-It checks the swipe recognizer (both directions, vertical scroll, small movements, one swipe per gesture, inertia, cooldown, thresholds), hotkey matching, stuck-key bookkeeping, keyboard mapping, the clipboard frame parser (split reads, several messages per read, size limit, unknown types), heartbeat/host-info frames, settings validation, RTT aggregation, missed-heartbeat detection and rolling packet-loss calculation. It prints `PASS`/`FAIL` per case.
+It checks the swipe recognizer (both directions, vertical scroll, small movements, one swipe per gesture, inertia, cooldown, thresholds), hotkey matching, stuck-key bookkeeping, keyboard mapping, the clipboard frame parser (split reads, several messages per read, size limit, unknown types), heartbeat/host-info frames, sound packets and the sound buffer (clock drift, lost order, pauses), settings validation, RTT aggregation, missed-heartbeat detection and rolling packet-loss calculation. It prints `PASS`/`FAIL` per case.
 
 **Manual checklist (needs the Mac, the PC and the permissions):**
 
@@ -387,6 +412,9 @@ It checks the swipe recognizer (both directions, vertical scroll, small movement
 18. Copy a password in a password manager: nothing is sent (log line).
 19. Switch clipboard sync off on one side: the other side shows it, and nothing is transferred in either direction.
 20. Switch between light and dark mode while the window is open: all sections stay readable.
+21. *Sound -> PC → Mac*, play music on the PC: it is heard on the Mac, the PC is silent, the volume keys control the Mac. Switch it off: the PC is heard again.
+22. *Sound -> Mac → PC*, play music on the Mac: it is heard on the PC and the Mac is silent. Switch it off, or quit either app: the Mac is heard again.
+23. Plug in headphones on each side while sound is playing: the sound follows.
 
 ## Troubleshooting
 
@@ -396,10 +424,13 @@ It checks the swipe recognizer (both directions, vertical scroll, small movement
 | `nc` says `timed out` / `No route to host` | Add the firewall rule above (or set the Windows network to Private); allow **Local Network** for your terminal in macOS; make sure both devices are on the same subnet and the Wi-Fi has no client isolation. |
 | IP starts with `26.` or `25.` | That is a VPN address (Radmin VPN / Hamachi). Use the `192.168.x.x` / `10.x.x.x` address of your home network. |
 | `Wrong secret` | Copy the secret from the Windows settings window. |
-| `Version mismatch` | The Mac app speaks protocol 5 and falls back to 2 by itself; this message means the two are further apart. Update both `MacKeyBridge.cpp` (rebuild the exe) and the Mac app. |
+| `Version mismatch` | The Mac app speaks protocol 6 and falls back to 2 by itself; this message means the two are further apart. Update both `MacKeyBridge.cpp` (rebuild the exe) and the Mac app. |
 | Clipboard page says *Update the Windows app* | The PC runs an older exe (protocol 2): rebuild it from this `MacKeyBridge.cpp`. |
 | Display page: *helper is not running* / *driver is not installed* | Do the setup in [Virtual display](#virtual-display-experimental). |
 | Display page: *Streaming*, but the window says *Waiting for video…* | The UDP video does not arrive: allow incoming connections for MacKeyBridge in the macOS firewall, and check that no VPN is between the computers. |
+| Sound page: *No answer from the PC* | The UDP packets do not arrive (with PC → Mac the PC is muted meanwhile; Mac → PC does not mute the Mac until they do): allow incoming connections for MacKeyBridge in the macOS firewall, and check that no VPN is between the computers. |
+| Sound, Mac → PC: everything looks right, but the PC is silent | Allow MacKeyBridge under *System Settings -> Privacy & Security -> Screen & System Audio Recording* (list *System Audio Recording Only*). After a rebuild, remove and re-add it, or run `tccutil reset AudioCapture local.mackeybridge.client`. |
+| Sound, PC → Mac: silent on the Mac | Look at the Windows volume mixer: the program must play on the default output. A few sound drivers record silence while they are muted: switch *Mute the computer that sends* off. |
 | Clipboard page says *Off in the Windows settings* | Tick *Sync the clipboard with the Mac* in the Windows settings (Connection tab) or in the tray menu. |
 | Copied text does not arrive | The log on both sides says why (marked private by a password manager, files, over 20 MB). Images need *Include images* on the Mac. |
 | *Start forwarding* is disabled / the window says a permission is missing | Grant **both** Accessibility and Input Monitoring (see [Permissions](#permissions-macos)). It activates by itself; if not, restart the app. After a rebuild, remove and re-add the entries or use `tccutil reset` (see above). |
@@ -423,7 +454,7 @@ Log file: `%APPDATA%\MacKeyBridge\log.txt` (enable *Debug mode* to log every key
 ## Security
 
 - Every connection is authenticated with an HMAC-SHA256 challenge-response using the shared secret (the secret is never sent over the network).
-- **Key presses, clipboard contents and the virtual display picture are not encrypted.** Anyone who can sniff your network can read what you type and copy, including passwords. Use a trusted network, or a VPN such as Tailscale and connect through its address. Clipboard sync skips content that password managers mark as private, and can be switched off on either side.
+- **Key presses, clipboard contents, the virtual display picture and sound are not encrypted.** Anyone who can sniff your network can read what you type and copy, including passwords. Use a trusted network, or a VPN such as Tailscale and connect through its address. Clipboard sync skips content that password managers mark as private, and can be switched off on either side.
 - Anyone who knows the secret and can reach the port can type on your PC. Keep the secret private and do not commit `settings.ini` to a repository.
 
 ## Limitations
@@ -442,9 +473,9 @@ Log file: `%APPDATA%\MacKeyBridge\log.txt` (enable *Debug mode* to log every key
 - The Mac client stores its settings, including the secret, in the app's preferences (`UserDefaults`) in plain text.
 - Clipboard sync covers text and images only (no files, no rich text formatting); one item at a time, up to 20 MB.
 
-## Protocol (version 5)
+## Protocol (version 6)
 
-After the TCP connection the server sends a 16-byte challenge; the client answers with `HMAC-SHA256(secret, nonce)` and the protocol version; the server replies `AUTH_OK` or `AUTH_FAIL` + reason (1 wrong secret, 2 version mismatch). The server accepts versions 2–5; the client offers 5 and steps down one by one to 2 when an older server answers *version mismatch*. Version 3 adds clipboard sync; version 4 adds hostname information and sequence-numbered heartbeat replies; version 5 adds the virtual display. Then the client sends events; the first byte is the type and fixes the length:
+After the TCP connection the server sends a 16-byte challenge; the client answers with `HMAC-SHA256(secret, nonce)` and the protocol version; the server replies `AUTH_OK` or `AUTH_FAIL` + reason (1 wrong secret, 2 version mismatch). The server accepts versions 2–6; the client offers 6 and steps down one by one to 2 when an older server answers *version mismatch*. Version 3 adds clipboard sync; version 4 adds hostname information and sequence-numbered heartbeat replies; version 5 adds the virtual display; version 6 adds sound. Then the client sends events; the first byte is the type and fixes the length:
 
 ```
 0x10 KEY_DOWN     [type][flags][code lo][code hi]       4 bytes (flags bit 0 = auto-repeat)
@@ -474,6 +505,17 @@ protocol 5 only, server to client:
 video, UDP, server to the port in DISP_START:
 [token 8]["VM"][version 1][flags][stream][0][frame u32][fragment u16][fragments u16][time us u64][len u16][payload]
 flags bit 0 = keyframe; the fragments of a frame joined together are one H.264 access unit (Annex B)
+
+protocol 6 only, client to server:
+0x60 AUDIO_START  [type][direction][flags][udp port u16][token 8]   13 bytes, direction 1 PC -> Mac, 2 Mac -> PC; flags bit 0 = mute the PC
+0x61 AUDIO_STOP   [type]                                 1 byte
+
+protocol 6 only, server to client:
+0x62 AUDIO_STATUS [type][state][direction][len u8][UTF-8 error]   4 + len bytes, state 0 off 1 starting 2 running 3 error
+
+sound, UDP, both directions between the port in AUDIO_START and the port the PC sends from:
+[token 8]["MA"][version 1][kind][position u32][frames u16][samples]   kind 0 = hello (no sound now), 1 = sound
+position = number of the first frame; samples = 16-bit stereo at 48 kHz, 240 frames per packet
 ```
 
 All integers are little-endian. Each side sends `CLIP_STATE` right after the handshake and whenever its setting changes, and sends `CLIPBOARD` only while the other side has announced *sync on*. A v4 server sends `HOST_INFO` once after a successful handshake. Unknown heartbeat flags are ignored for compatibility; only exact request frames are answered, so two peers cannot start a reply loop.

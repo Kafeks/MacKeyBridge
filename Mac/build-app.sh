@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds MacKeyBridge.app from main.swift, Clipboard.swift, KeyboardMapping.swift, Diagnostics.swift, DisplayProtocol.swift, DisplayViewer.swift and UI.swift (needs the Xcode command line tools: xcode-select --install).
+# Builds MacKeyBridge.app from main.swift, Clipboard.swift, KeyboardMapping.swift, Diagnostics.swift, DisplayProtocol.swift, DisplayViewer.swift, AudioStream.swift, AudioBridge.swift and UI.swift (needs the Xcode command line tools: xcode-select --install).
 # Usage:  chmod +x build-app.sh && ./build-app.sh
 set -e
 cd "$(dirname "$0")"
@@ -9,7 +9,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 
 SWIFT_TARGET="$(uname -m)-apple-macosx12.0"
-swiftc -O -target "$SWIFT_TARGET" main.swift Clipboard.swift KeyboardMapping.swift Diagnostics.swift DisplayProtocol.swift DisplayViewer.swift UI.swift -o "$APP/Contents/MacOS/MacKeyBridge"
+swiftc -O -target "$SWIFT_TARGET" main.swift Clipboard.swift KeyboardMapping.swift Diagnostics.swift DisplayProtocol.swift DisplayViewer.swift AudioStream.swift AudioBridge.swift UI.swift -o "$APP/Contents/MacOS/MacKeyBridge"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -27,7 +27,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>MacKeyBridge connects to your Windows PC on the local network to send keyboard and trackpad input, to sync the clipboard and to show a Windows monitor.</string>
+    <string>MacKeyBridge connects to your Windows PC on the local network to send keyboard and trackpad input, to sync the clipboard, to show a Windows monitor and to share sound.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>MacKeyBridge records what this Mac plays to play it on your Windows PC, only while you have chosen Mac → PC on the Sound page.</string>
 </dict>
 </plist>
 PLIST

@@ -64,6 +64,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "Audio/AudioSession.hpp"
 #include "Display/DisplaySession.hpp"
 
 inline std::string narrow(const std::wstring& w) {
@@ -105,7 +106,7 @@ void write(Level lvl, const char* fmt, ...)
 #define LOG_WARN(...)  Log::write(Log::Level::Warn, __VA_ARGS__)
 #define LOG_ERROR(...) Log::write(Log::Level::Error, __VA_ARGS__)
 
-// Wire protocol between the macOS client and the Windows server (version 4; versions 3 and 2 clients are still
+// Wire protocol between the macOS client and the Windows server (version 6; versions 5 to 2 clients are still
 // accepted). Mirrored by constants at the top of the macOS client (main.swift).
 //
 // Handshake (once per TCP connection):
@@ -113,7 +114,7 @@ void write(Level lvl, const char* fmt, ...)
 //   client -> server : [0x02 AUTH][version][32 bytes HMAC-SHA256(secret, nonce)]
 //   server -> client : [0x03 AUTH_OK]   or   [0x04 AUTH_FAIL][reason]  (then close)
 //                      reason: 1 = wrong secret, 2 = protocol version mismatch
-//   The client offers version 4 and steps down (4 -> 3 -> 2) when an older server answers "version mismatch".
+//   The client offers version 6 and steps down one by one to 2 when an older server answers "version mismatch".
 //
 // Events (client -> server). The first byte is the type and determines the length:
 //   0x10 KEY_DOWN     [type][flags][code lo][code hi]            4 bytes (flags bit0 = auto-repeat)
@@ -137,9 +138,16 @@ void write(Level lvl, const char* fmt, ...)
 // Diagnostics (server -> client from version 4, heartbeat replies on every version):
 //   PING request is answered on the existing connection with PING reply and the same sequence. The server also
 //   sends 0x40 HOST_INFO [type][len u8][UTF-8 hostname] once after a version-4 handshake.
+//
+// Sound (protocol 6). The sound itself is UDP, see Audio/Stream.hpp; the Mac opens the port, we send first.
+//   0x60 AUDIO_START  [type][direction][flags][udp port u16][token 8]   13 bytes, client -> server
+//                                                 direction 1 = PC -> Mac, 2 = Mac -> PC; flags bit0 = mute this PC
+//   0x61 AUDIO_STOP   [type]                                             1 byte, client -> server
+//   0x62 AUDIO_STATUS [type][state][direction][len u8][UTF-8 error]      4 + len bytes, server -> client
+//                                                 state 0 off, 1 starting, 2 running, 3 error
 
 namespace proto {
-constexpr uint8_t  kVersion     = 5;  // newest protocol we speak (5 adds virtual display streaming)
+constexpr uint8_t  kVersion     = 6;  // newest protocol we speak (5 adds the virtual display, 6 sound)
 constexpr uint8_t  kMinVersion  = 2;  // oldest client we still accept (keyboard + trackpad, no clipboard)
 constexpr uint16_t kDefaultPort = 47800;
 constexpr size_t   kNonceLen    = 16;
@@ -169,6 +177,10 @@ constexpr uint8_t  kDispStart     = 0x51;
 constexpr uint8_t  kDispKeyframe  = 0x52;
 constexpr uint8_t  kDispStop      = 0x53;
 constexpr uint8_t  kDispStats     = 0x54;
+constexpr uint8_t  kAudioStart    = 0x60;
+constexpr uint8_t  kAudioStop     = 0x61;
+constexpr uint8_t  kAudioStatus   = 0x62;
+constexpr uint8_t  kAudioFlagMute = 0x01;
 constexpr size_t   kHostInfoMax   = 255;
 constexpr uint8_t  kClipText      = 1;
 constexpr uint8_t  kClipPng       = 2;
@@ -193,6 +205,8 @@ inline size_t eventLength(uint8_t type) {
         case kDispStart:   return 18; // protocol 5, Mac -> server
         case kDispKeyframe:
         case kDispStop:    return 1;
+        case kAudioStart:  return 13; // protocol 6, Mac -> server
+        case kAudioStop:   return 1;
         default:           return 0;
     }
 }
@@ -232,6 +246,9 @@ struct Config {
 
     // --- Virtual display (protocol 5) ---
     bool displayEnabled = false;    // the Mac may switch on an extra monitor and show it (mode chosen on the Mac)
+
+    // --- Sound (protocol 6) ---
+    bool audioEnabled = true;       // the Mac may play this PC's sound or send its own (started on the Mac)
 
     // --- Startup / misc ---
     bool minimizeToTray = true;
@@ -486,12 +503,16 @@ public:
 
     void sendDisplayStatus(const display::StreamStatus& status);
     void sendDisplayStats(const display::StreamStats& stats);
+    void sendAudioStatus(const audio::SessionStatus& status);
 
     std::function<void()> onStatus;  // called from the network thread whenever the state changes
     // Virtual display requests; called on the network thread, must not block. Set before start().
     std::function<void(const display::RenderConfig&)> onDisplayStart;
     std::function<void()> onDisplayKeyframe;
     std::function<void()> onDisplayStop;
+    // Sound requests; same rules.
+    std::function<void(const audio::SessionConfig&)> onAudioStart;
+    std::function<void()> onAudioStop;
     // Clipboard contents from the Mac; called on the network thread.
     std::function<void(uint8_t kind, std::vector<uint8_t>&& data)> onClipboard;
 
@@ -564,7 +585,7 @@ constexpr UINT kMsgShowSettings = WM_APP + 5;
 namespace UI {
 // Creates the tray icon + hidden main window, runs the message loop. Returns the exit code.
 int run(HINSTANCE inst, LanguageManager& lang, KeyboardManager& kb, NetworkServer& net,
-        display::DisplaySession& display, bool showSettings);
+        display::DisplaySession& display, audio::AudioSession& audio, bool showSettings);
 }  // namespace UI
 
 namespace Log {
@@ -718,6 +739,8 @@ bool Settings::load() {
 
         c.displayEnabled = B(L"Display", L"enabled", c.displayEnabled);
 
+        c.audioEnabled = B(L"Sound", L"enabled", c.audioEnabled);
+
         c.minimizeToTray = B(L"Startup", L"minimizeToTray", c.minimizeToTray);
         c.debug = B(L"Startup", L"debug", c.debug);
     }
@@ -774,6 +797,8 @@ void Settings::save(const Config& c) const {
     putStr(P, L"Clipboard", L"sync", b(c.clipboardSync));
 
     putStr(P, L"Display", L"enabled", b(c.displayEnabled));
+
+    putStr(P, L"Sound", L"enabled", b(c.audioEnabled));
 
     putStr(P, L"Startup", L"minimizeToTray", b(c.minimizeToTray));
     putStr(P, L"Startup", L"debug", b(c.debug));
@@ -1848,6 +1873,7 @@ void NetworkServer::serve(SOCKET s, const std::string& peer, uint8_t version) {
         size_t len = proto::eventLength(ev[0]);
         if (ev[0] == proto::kClipState && version < 3) len = 0;
         if ((ev[0] == proto::kDispStart || ev[0] == proto::kDispKeyframe || ev[0] == proto::kDispStop) && version < 5) len = 0;
+        if ((ev[0] == proto::kAudioStart || ev[0] == proto::kAudioStop) && version < 6) len = 0;
         if (len == 0) {
             LOG_WARN("Unknown packet type 0x%02X from %s, dropping connection", ev[0], peer.c_str());
             break;
@@ -1910,6 +1936,20 @@ void NetworkServer::serve(SOCKET s, const std::string& peer, uint8_t version) {
             case proto::kDispStop:
                 if (onDisplayStop) onDisplayStop();
                 break;
+            case proto::kAudioStart: {
+                if (ev[1] != (uint8_t)audio::Direction::ToMac && ev[1] != (uint8_t)audio::Direction::FromMac) break;
+                audio::SessionConfig ac;
+                ac.direction = (audio::Direction)ev[1];
+                ac.mutePc = (ev[2] & proto::kAudioFlagMute) != 0;
+                ac.peerIp = peer;
+                ac.peerPort = (uint16_t)(ev[3] | (ev[4] << 8));
+                std::copy(ev + 5, ev + 5 + ac.token.size(), ac.token.begin());
+                if (onAudioStart) onAudioStart(ac);
+                break;
+            }
+            case proto::kAudioStop:
+                if (onAudioStop) onAudioStop();
+                break;
             default:
                 bad = true;
                 break;
@@ -1917,6 +1957,7 @@ void NetworkServer::serve(SOCKET s, const std::string& peer, uint8_t version) {
     }
     kb_.onAllUp();  // never leave keys stuck after a disconnect
     if (version >= 5 && onDisplayStop) onDisplayStop();
+    if (version >= 6 && onAudioStop) onAudioStop();
     {
         std::lock_guard<std::mutex> lk(mu_);
         client_.clear();
@@ -1994,6 +2035,15 @@ void NetworkServer::sendDisplayStats(const display::StreamStats& stats) {
     const uint16_t rtt = std::min<uint16_t>(stats.rttMs, 65535);
     queueLocked({proto::kDispStats, stats.fps, (uint8_t)(kbps & 0xFF), (uint8_t)(kbps >> 8), stats.encodeMs,
                  (uint8_t)(drops & 0xFF), (uint8_t)(drops >> 8), (uint8_t)(rtt & 0xFF), (uint8_t)(rtt >> 8)});
+}
+
+void NetworkServer::sendAudioStatus(const audio::SessionStatus& status) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (active_ == INVALID_SOCKET || outClosed_ || version_ < 6) return;
+    const std::string text = status.message.substr(0, 200);
+    std::vector<uint8_t> msg = {proto::kAudioStatus, (uint8_t)status.state, (uint8_t)status.direction, (uint8_t)text.size()};
+    msg.insert(msg.end(), text.begin(), text.end());
+    queueLocked(std::move(msg));
 }
 
 void NetworkServer::setClipboardEnabled(bool on) {
@@ -2526,7 +2576,7 @@ enum : int {
     IDC_LANG1, IDC_LANG2, IDC_LANG3, IDC_METHOD, IDC_CURLANG, IDC_DETECT,
     IDC_ADDR, IDC_PORT, IDC_SECRET, IDC_STATUS, IDC_LOCALIPS, IDC_CMDLINE,
     IDC_AUTOSTART, IDC_MINTRAY, IDC_DEBUG, IDC_CLIPSYNC, IDC_CLIPSTATUS,
-    IDC_DISPENABLE, IDC_DISPSTATUS,
+    IDC_DISPENABLE, IDC_DISPSTATUS, IDC_AUDIOENABLE, IDC_AUDIOSTATUS,
     IDC_SAVE, IDC_CLOSE, IDC_OPENTEST,
     IDC_DRYRUN, IDC_PHYS, IDC_DET, IDC_SCAN, IDC_VK, IDC_MAPPED, IDC_LOG
 };
@@ -2538,6 +2588,7 @@ struct AppState {
     KeyboardManager* kb = nullptr;
     NetworkServer* net = nullptr;
     display::DisplaySession* display = nullptr;
+    audio::AudioSession* audio = nullptr;
     TrayIcon tray;
     HFONT font = nullptr, bigFont = nullptr;
     HBRUSH white = nullptr;
@@ -2646,11 +2697,26 @@ std::wstring displayStatusText() {
     }
 }
 
+std::wstring audioStatusText() {
+    if (!Settings::instance().get()->audioEnabled) return L"Sound: off";
+    if (!S.audio) return L"Sound: unavailable";
+    const auto st = S.audio->status();
+    const bool toMac = st.direction == audio::Direction::ToMac;
+    switch (st.state) {
+        case audio::SessionState::Starting: return L"Sound: starting";
+        case audio::SessionState::Running:
+            return toMac ? L"Sound: this PC is heard on the Mac" : L"Sound: the Mac is heard on this PC";
+        case audio::SessionState::Error: return L"Sound: " + widen(st.message);
+        default: return L"Sound: waiting for the Mac";
+    }
+}
+
 void refreshSettingsStatus() {
     if (!S.settings) return;
     SetDlgItemTextW(S.settings, IDC_STATUS, statusText().c_str());
     SetDlgItemTextW(S.settings, IDC_CLIPSTATUS, clipStatusText().c_str());
     SetDlgItemTextW(S.settings, IDC_DISPSTATUS, displayStatusText().c_str());
+    SetDlgItemTextW(S.settings, IDC_AUDIOSTATUS, audioStatusText().c_str());
     LANGID l = langOf(currentForeignLayout());
     std::wstring t = L"Current Windows layout: " + LanguageManager::code3(l) + L"  (" +
                      LanguageManager::displayName(l) + L")";
@@ -2680,6 +2746,11 @@ void applyConfig() {
         off.state = display::StreamState::Error;
         off.message = "Switched off in the Windows settings";
         S.net->sendDisplayStatus(off);
+    }
+    if (!c->audioEnabled && S.audio && S.audio->status().state != audio::SessionState::Off) {
+        const audio::Direction direction = S.audio->status().direction;  // stop() resets it
+        S.audio->stop();
+        S.net->sendAudioStatus({audio::SessionState::Error, direction, "Switched off in the Windows settings"});
     }
     const std::string key = c->bindAddress + ":" + std::to_string(c->port) + "/" + c->secret;
     if (c->enabled) {
@@ -2765,6 +2836,7 @@ void loadUi(HWND h) {
     chk(IDC_DEBUG, c.debug);
     chk(IDC_CLIPSYNC, c.clipboardSync);
     chk(IDC_DISPENABLE, c.displayEnabled);
+    chk(IDC_AUDIOENABLE, c.audioEnabled);
 
     std::wstring ips;
     for (const auto& ip : S.ips) ips += (ips.empty() ? L"" : L", ") + widen(ip);
@@ -2827,6 +2899,7 @@ bool saveUi(HWND h) {
     c.clipboardSync = on(IDC_CLIPSYNC);
 
     c.displayEnabled = on(IDC_DISPENABLE);
+    c.audioEnabled = on(IDC_AUDIOENABLE);
 
     setAutostart(on(IDC_AUTOSTART));
     Settings::instance().set(c);  // saves + applyConfig()
@@ -2842,8 +2915,8 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             S.pages.clear();
             S.ips = localIPv4();
             S.tab = ctl(h, WC_TABCONTROLW, L"", WS_TABSTOP | WS_CLIPSIBLINGS, 8, 8, 524, 380, IDC_TAB);
-            const wchar_t* names[] = {L"Keyboard", L"Languages", L"Connection", L"Display", L"Startup"};
-            for (int i = 0; i < 5; ++i) {
+            const wchar_t* names[] = {L"Keyboard", L"Languages", L"Connection", L"Display", L"Sound", L"Startup"};
+            for (int i = 0; i < 6; ++i) {
                 TCITEMW it{};
                 it.mask = TCIF_TEXT;
                 it.pszText = (LPWSTR)names[i];
@@ -2927,11 +3000,19 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                   24, 136, 486, 60);
             label(3, L"The picture is not encrypted: use a trusted network.", 24, 204, 490);
 
-            // --- page 4: Startup
-            check(4, L"Start with Windows", IDC_AUTOSTART, 52);
-            check(4, L"Start minimized to the tray (no window at startup)", IDC_MINTRAY, 80);
-            check(4, L"Debug mode (log every key event)", IDC_DEBUG, 108);
-            label(4, L"Log file: %APPDATA%\\MacKeyBridge\\log.txt", 24, 150, 490);
+            // --- page 4: Sound
+            check(4, L"Share sound with the Mac", IDC_AUDIOENABLE, 52);
+            label(4, L"", 24, 84, 490, 40, IDC_AUDIOSTATUS);
+            label(4, L"The direction is chosen in the Mac app (Sound page): hear this PC on the Mac, or hear the Mac on "
+                     L"this PC. The default Windows sound output is used.",
+                  24, 136, 486, 60);
+            label(4, L"Sound is not encrypted: use a trusted network.", 24, 204, 490);
+
+            // --- page 5: Startup
+            check(5, L"Start with Windows", IDC_AUTOSTART, 52);
+            check(5, L"Start minimized to the tray (no window at startup)", IDC_MINTRAY, 80);
+            check(5, L"Debug mode (log every key event)", IDC_DEBUG, 108);
+            label(5, L"Log file: %APPDATA%\\MacKeyBridge\\log.txt", 24, 150, 490);
 
             // --- buttons (always visible)
             ctl(h, L"BUTTON", L"Keyboard Test...", BS_PUSHBUTTON | WS_TABSTOP, 16, 398, 140, 30, IDC_OPENTEST);
@@ -3206,6 +3287,13 @@ LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case kMsgShowSettings:
             openSettings();
             return 0;
+        case WM_ENDSESSION:
+            // Windows ends the process right after this: do not leave the PC muted (AudioSession unmutes it).
+            if (w && S.audio) {
+                S.audio->stop();
+                for (int i = 0; i < 50 && S.audio->status().state != audio::SessionState::Off; ++i) Sleep(10);
+            }
+            return 0;
         case WM_DESTROY:
             KillTimer(h, kTimerTray);
             KillTimer(h, kTimerClipboard);
@@ -3222,12 +3310,13 @@ LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 namespace UI {
 
 int run(HINSTANCE inst, LanguageManager& lang, KeyboardManager& kb, NetworkServer& net,
-        display::DisplaySession& display, bool showSettings) {
+        display::DisplaySession& display, audio::AudioSession& audio, bool showSettings) {
     S.inst = inst;
     S.lang = &lang;
     S.kb = &kb;
     S.net = &net;
     S.display = &display;
+    S.audio = &audio;
     S.dpi = (int)GetDpiForSystem();
     S.white = (HBRUSH)GetStockObject(WHITE_BRUSH);
     const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));  // WIC: clipboard images
@@ -3344,7 +3433,18 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         };
         net.onDisplayKeyframe = [&display] { display.requestKeyframe(); };
         net.onDisplayStop = [&display] { display.stop(); };
-        rc = UI::run(inst, lang, kb, net, display, showSettings);  // stops the server before it returns
+        audio::AudioSession audio([&net](const audio::SessionStatus& s) {
+            if (s.state == audio::SessionState::Error) LOG_WARN("Sound: %s", s.message.c_str());
+            else if (s.state == audio::SessionState::Running)
+                LOG_INFO("Sound: %s", s.direction == audio::Direction::ToMac ? "PC -> Mac" : "Mac -> PC");
+            net.sendAudioStatus(s);
+        });
+        net.onAudioStart = [&net, &audio](const audio::SessionConfig& c) {
+            if (Settings::instance().get()->audioEnabled) audio.start(c);
+            else net.sendAudioStatus({audio::SessionState::Error, c.direction, "Switch it on in the Windows app: Settings - Sound"});
+        };
+        net.onAudioStop = [&audio] { audio.stop(); };
+        rc = UI::run(inst, lang, kb, net, display, audio, showSettings);  // stops the server before it returns
     }
 
     LOG_INFO("MacKeyBridge exited");
