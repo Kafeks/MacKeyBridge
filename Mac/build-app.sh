@@ -6,7 +6,8 @@ cd "$(dirname "$0")"
 
 APP="MacKeyBridge.app"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp Icon/AppIcon.icns "$APP/Contents/Resources/"   # drawn by Icon/make-icon.swift
 
 SWIFT_TARGET="$(uname -m)-apple-macosx12.0"
 swiftc -O -target "$SWIFT_TARGET" main.swift Clipboard.swift KeyboardMapping.swift Diagnostics.swift DisplayProtocol.swift DisplayViewer.swift AudioStream.swift AudioBridge.swift UI.swift -o "$APP/Contents/MacOS/MacKeyBridge"
@@ -20,6 +21,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleDisplayName</key><string>MacKeyBridge</string>
     <key>CFBundleIdentifier</key><string>local.mackeybridge.client</string>
     <key>CFBundleExecutable</key><string>MacKeyBridge</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>3.0</string>
     <key>CFBundleVersion</key><string>4</string>
