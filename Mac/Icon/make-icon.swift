@@ -13,7 +13,7 @@ func color(_ hex: UInt32) -> CGColor {
             blue: CGFloat(hex & 255) / 255, alpha: 1)
 }
 
-let background = color(0x1B1F3A), sign = color(0xF7A8D9)
+let background = color(0x2C2E33), sign = color(0xF7F7F5)
 
 /// The sign around (0, 0). The square loops are a little smaller than the round ones, so that both look equally big.
 func signPath() -> CGPath {
